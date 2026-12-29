@@ -1,0 +1,82 @@
+# The Slackware packages of the EAC image (PROFILE=eac), names separated by
+# spaces. Nothing else of the tree is installed. Made with depgraph
+# (2026-12-28). The build stops if a name is not in the tree, and lists
+# libraries that miss another one.
+
+# The base system: boot, disks, network, ssh
+aaa_base aaa_glibc-solibs aaa_libraries aaa_terminfo acl acpid attr bash bin
+binutils bluez bluez-firmware bzip2 ca-certificates coreutils cpio cracklib
+cryptsetup curl dbus dcron devs dhcpcd dialog diffutils dosfstools dracut
+e2fsprogs efibootmgr efivar elogind elvis etc eudev file findutils fuse
+fuse3 gawk gettext glibc glibc-i18n glibc-zoneinfo gptfdisk grep gzip
+haveged hostname hwdata infozip intel-microcode iproute2 iptables iputils iw
+kbd kernel-firmware kmod less libnss_nis libpwquality lm_sensors localed
+logrotate lsof ModemManager nano ncurses net-tools network-scripts
+NetworkManager nss-mdns ntp openresolv openssh openssl openssl-solibs pam
+parted patch pciutils perl pkgtools polkit procps-ng python3 rsync sed
+shadow smartmontools sof-firmware strace sudo sysfsutils sysklogd sysvinit
+sysvinit-functions sysvinit-scripts tar time timedated udisks2 upower
+usb_modeswitch usbutils utempter util-linux wget which wireless-regdb
+wpa_supplicant xz zlib zstd
+
+# The desktop: Xfce on Wayland (labwc), Firefox
+accountsservice adwaita-icon-theme blueman desktop-file-utils
+elementary-xfce exo garcon gcr gnome-keyring gsettings-desktop-schemas gvfs
+hicolor-icon-theme iso-codes labwc mousepad mozilla-firefox mozilla-nss
+network-manager-applet pavucontrol polkit-gnome shared-mime-info
+sound-theme-freedesktop thunar thunar-volman tumbler xcursor-themes
+xdg-desktop-portal xdg-desktop-portal-gtk xdg-user-dirs xdg-utils
+xfce4-appfinder xfce4-notifyd xfce4-panel xfce4-power-manager
+xfce4-pulseaudio-plugin xfce4-session xfce4-settings xfce4-terminal
+xfce4-whiskermenu-plugin xfconf xfdesktop xfwm4 zenity
+
+# Graphics (the game uses X11: Xwayland). NVIDIA's installer looks for xorg-server
+egl-wayland eglexternalplatform intel-media-driver intel-vaapi-driver
+libglvnd libva-utils mesa seatd setxkbmap vulkan-sdk wayland wayland-utils
+wlroots xauth xisxwayland xkbcomp xkeyboard-config xorg-server
+xorg-server-xwayland xprop xrandr
+
+# Sound and video (daemon starts pipewire)
+alsa-lib alsa-plugins alsa-utils daemon ffmpeg gst-plugins-bad-free
+gst-plugins-base gst-plugins-good gst-plugins-libav gstreamer openal-soft
+pipewire pulseaudio SDL2 SDL3 wireplumber
+
+# Fonts
+dejavu-fonts-ttf encodings font-alias font-cursor-misc font-misc-misc
+hack-fonts-ttf liberation-fonts-ttf mkfontscale noto-emoji noto-fonts-ttf
+
+# Libraries and others that the ones above need
+aalib aom aspell at-spi2-core audiofile avahi boost brotli c-ares cairo
+cairomm1 cdparanoia colord cups cyrus-sasl dav1d db48 dbus-python duktape
+elfutils enchant esound ffmpegthumbnailer fftw flac flex fluidsynth
+fontconfig freeglut freetype fribidi gcc gcc-g++ gcr4 gd gdbm gdk-pixbuf2
+giflib gjs glade glib-networking glib2 glibmm2 glu gmp gnutls gpgme gpgmepp
+graphene graphite2 gspell gtk+2 gtk+3 gtk-layer-shell gtk4 gtkmm4
+gtksourceview4 harfbuzz highway hunspell icu4c Imath iniparser intel-gmmlib
+jansson json-c json-glib keybinder3 keyutils krb5 lame lcms2 libadwaita
+libappindicator libarchive libass libassuan libasyncns libatasmart
+libblockdev libbluray libbytesize libcaca libcanberra libcap-ng libcbor
+libcddb libcdio libcdio-paranoia libdaemon libdbusmenu libdecor libdeflate
+libdisplay-info libdrm libedit libei libepoxy libevdev libevent libexif
+libffi libfido2 libfontenc libgcrypt libgphoto2 libgsf libgtop libgudev
+libgusb libical libICE libidn2 libieee1284 libimobiledevice
+libimobiledevice-glue libinput libjpeg-turbo libjxl libmbim libmnl libmtp
+libndp libnetfilter_conntrack libnfnetlink libnftnl libnice libnl3 libnma
+libnotify libnsl libogg libpcap libpciaccess libplacebo libplist libproxy
+libpsl libqmi libqrtr-glib librsvg libsamplerate libsecret libsfdo
+libsigc++3 libSM libsndfile libsodium libsoup libsoup3 libssh libssh2
+libtasn1 libtatsu libtheora libtiff libtirpc libtraceevent libtracefs
+libunibreak libunistring liburing libusbmuxd libva libvdpau libvisual
+libvorbis libvpx libwacom libwebp libwnck3 libX11 libXau libxcb
+libXcomposite libXcursor libxcvt libXdamage libXdmcp libXext libxfce4ui
+libxfce4util libxfce4windowing libXfixes libXfont2 libXft libXi libXinerama
+libxkbcommon libxkbfile libxklavier libxml2 libXmu libXpm libXpresent
+libXrandr libXrender libXres libXScrnSaver libxshmfence libXt libXtst libXv
+libXxf86vm libyaml llvm lmdb lua lz4 lzlib lzo mozjs140 mpfr mpg123 mtdev
+ndctl neon nettle newt nghttp2 nghttp3 ngtcp2 ocl-icd openexr openjpeg
+openjph openldap opensc opus orc p11-kit pango pangomm2 pcre pcre2 pcsc-lite
+pixman poppler pycairo pygobject3 qrencode samba sane sbc sdl simdutf speex
+speexdsp spirv-llvm-translator sqlite startup-notification taglib talloc
+tevent tree-sitter v4l-utils vid.stab volume_key vte wavpack xcb-util
+xcb-util-errors xcb-util-keysyms xcb-util-renderutil xcb-util-wm xxHash
+zxing-cpp

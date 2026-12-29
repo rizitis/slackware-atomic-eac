@@ -1,0 +1,119 @@
+#!/bin/bash
+#
+# eac-setup: what an EAC image needs once on each machine. Asks what to do.
+#
+#   1 service   Epic's anti-cheat service: downloads Epic's setup program
+#               and installs the service (kept on /persist)
+#   2 keys      Secure Boot keys: makes this system's keys (once per disk)
+#               and enrolls them in the firmware of this machine, with
+#               Microsoft's and CachyOS's. Secure Boot itself is then
+#               switched on in the firmware settings, by hand.
+#   3 check     eac-check: what Easy Anti-Cheat wants, and what is missing
+
+set -uo pipefail
+PATH=/usr/sbin:/sbin:/usr/bin:/bin
+A=/usr/local/libexec/eac-sysvinit
+SETUP_URL=https://modules-cdn.eac-prod.on.epicgames.com/service/linux_x64/easyanticheat_eos_setup
+
+die() { echo "eac-setup: $*" >&2; exit 1; }
+yes_no() {
+  local a
+  printf "%s [yes/no]: " "$1"
+  read -r a || a=no
+  [ "$a" = yes ]
+}
+[ "$(id -u)" = 0 ] || die "must be run as root"
+
+service() {
+  local users user uid tmp
+  users=$(awk -F: '$3 >= 1000 && $3 < 60000 { print $1 }' /etc/passwd | tr '\n' ' ')
+  user=${users%% *}
+  printf "User who plays (%s) [%s]: " "${users% }" "$user"
+  read -r uid || uid=
+  [ -z "$uid" ] || user=$uid
+  uid=$(id -u "$user" 2> /dev/null) || die "no user $user"
+  [ "$uid" -ne 0 ] || die "not root"
+  /etc/rc.d/rc.eac status > /dev/null 2>&1 || /etc/rc.d/rc.eac start ||
+    die "the service adapter does not start, see /var/log/easyanticheat_eos.log"
+  # not /tmp: the user must run it too, and it stays small in RAM
+  tmp=$(mktemp -d /var/tmp/eac-setup.XXXXXX) || die "mktemp failed"
+  chmod 0755 "$tmp"
+  echo "Downloading Epic's setup program ..."
+  curl -fL --progress-bar -o "$tmp/easyanticheat_eos_setup" "$SETUP_URL" || { rm -rf "$tmp"; die "cannot download $SETUP_URL"; }
+  chmod 0755 "$tmp/easyanticheat_eos_setup"
+  cd "$tmp" || die "cannot use $tmp"
+  # /usr is read-only, so Epic's installer would make an extension for
+  # systemd-sysext, which is not here. --immutable=0, its own option, has it
+  # write its files directly: /usr/local/bin and the units are on /persist.
+  env PATH="$A/bin:$PATH" LD_LIBRARY_PATH="$A/lib" ./easyanticheat_eos_setup install standalone --uid="$uid" --immutable=0
+  echo "Epic's installer: exit code $?"
+  "$A/eac-activate" --check
+  echo "Adapter against Epic's unit files: exit code $?"
+  su "$user" -s /bin/sh -c "cd '$tmp' && env PATH='$A/bin:$PATH' LD_LIBRARY_PATH='$A/lib' ./easyanticheat_eos_setup verify-installation standalone"
+  echo "verify-installation as $user: exit code $?   (0 is good)"
+  cd /
+  rm -rf "$tmp"
+  echo "Epic's files:"
+  ls -l /usr/local/bin/easyanticheat_eos /usr/lib/systemd/system/easyanticheat_eos.* 2>&1
+}
+
+keys() {
+  local mode vendor args
+  mode=$(od -An -tu1 -j4 -N1 /sys/firmware/efi/efivars/SetupMode-8be4df61-93ca-11d2-aa0d-00e098032b8c 2> /dev/null | tr -d ' ')
+  if sbctl list-enrolled-keys 2> /dev/null | grep -q 'CachyOS EAC CA'; then
+    echo "The CachyOS EAC CA is already in this machine's firmware. Nothing to do."
+    return
+  fi
+  if [ "$mode" != 1 ]; then
+    echo "The firmware is not in Setup Mode. In its settings clear the Secure Boot"
+    echo "keys (Clear All Secure Boot Keys, Reset to Setup Mode), leave Secure Boot"
+    echo "off, start this system again and run eac-setup."
+    return
+  fi
+  vendor=$(cat /sys/class/dmi/id/board_vendor 2> /dev/null)
+  args=(--microsoft --firmware-builtin --custom)
+  # CachyOS: the firmware's own keys can cause a violation on these
+  case "$vendor" in
+    ASUS*|Gigabyte*) args=(--microsoft --custom) ;;
+  esac
+  echo "Machine: $vendor $(cat /sys/class/dmi/id/product_name 2> /dev/null)"
+  echo "This writes the Secure Boot keys of THIS machine: this disk's own, Microsoft's,"
+  echo "the firmware's (${args[*]}) and the CachyOS EAC CA."
+  echo "With Secure Boot on, other systems here whose boot loader is not signed"
+  echo "do not start; with it off they do."
+  yes_no "Enroll them?" || { echo "Nothing done."; return; }
+  if [ ! -f /var/lib/sbctl/keys/db/db.key ]; then
+    sbctl create-keys || die "sbctl create-keys failed"
+    [ -e /root/sbctl-backup ] || cp -a /var/lib/sbctl /root/sbctl-backup
+    echo "Copy of the private keys: /root/sbctl-backup (do not share it)"
+  fi
+  [ -f /var/lib/sbctl/keys/custom/db/cachyos-eac-ca.der ] || die "the CachyOS certificate is not in /var/lib/sbctl"
+  if ! sbctl enroll-keys "${args[@]}"; then
+    [ "${args[1]}" = --firmware-builtin ] || die "sbctl enroll-keys failed"
+    echo "That did not work with the firmware's own keys."
+    yes_no "Try without them (Microsoft's stay)?" || die "keys NOT enrolled"
+    sbctl enroll-keys --microsoft --custom || die "sbctl enroll-keys failed"
+  fi
+  sbctl list-enrolled-keys
+  if sbctl list-enrolled-keys 2> /dev/null | grep -q 'CachyOS EAC CA'; then
+    echo
+    echo "Good. Now restart, enter the firmware settings and set Secure Boot to"
+    echo "Enabled. If it offers factory keys, answer No: they would replace these."
+  else
+    echo
+    echo "The CachyOS EAC CA is NOT in the list: do not switch Secure Boot on."
+  fi
+}
+
+echo "What to do?"
+echo "  1) service   install Epic's anti-cheat service (needs the network)"
+echo "  2) keys      Secure Boot keys of this machine"
+echo "  3) check     what Easy Anti-Cheat wants, and what is missing"
+printf "Choice [1-3]: "
+read -r n || n=
+case "$n" in
+  1|service) service ;;
+  2|keys) keys ;;
+  3|check) exec /usr/sbin/eac-check ;;
+  *) echo "Nothing done." ;;
+esac

@@ -1,0 +1,257 @@
+#!/bin/bash
+#
+# tools/build: build an ImmutableSlack image, asking what to build. Runs the builder, writes the log outside the repository and gives
+# the output to the user who owns the repository (chown), ready for
+# ./atomic test.
+#
+#   ./atomic build      (as root: su -c "./atomic build", or sudo)
+#
+# The builders read slackware-atomic.conf (top of the repository) for
+# LOCAL_REPO, ROOT_PASS, ROOT_AUTHORIZED_KEYS, SSH_ROOT_PASSWORD and, for
+# the ImmutableSlack desktop, DEFAULT_USER and USER_PASS. There are no
+# default passwords: atomic-build stops before the build if one is missing.
+# Every build starts from scratch (CLEAN_ENV=1), in its own folder
+# output_*/<date>-<time>-<kind>/ (update images in output_update/), so no
+# build overwrites another; the 3 newest of each kind are kept.
+#
+# With LOCAL_REPO_I686 in slackware-atomic.conf (the slackware directory of
+# an i686 tree) it also asks x86_64 or i686. An i686 build uses that tree,
+# extra packages from <tool>/custom_i686/ and its own output directories
+# (output_i686/, output_update_i686/), so the x86_64 output is kept.
+#
+# SLOT_MB_DESKTOP and SLOT_MB_MINIMAL (with _I686 for i686)
+# in slackware-atomic.conf are the slot sizes, in MB, of each profile. A
+# full build and an update image of the same profile get the same size
+# (ROOT_PART_MB), because atomic-update only takes an image of the size of
+# the slot. Not set: the builder's default.
+
+set -euo pipefail
+
+REPO="$(cd "$(dirname "$0")/.." && pwd)"
+CONF="$REPO/slackware-atomic.conf"
+
+die() { echo "atomic build: $*" >&2; exit 1; }
+
+[ "$(id -u)" -eq 0 ] || die "run it as root, e.g.: su -c \"./atomic build\"   (or: sudo ./atomic build)"
+
+if [ ! -f "$CONF" ]; then
+    echo "atomic build: $CONF not found. Once, at the top of the repository:" >&2
+    echo "  cp slackware-atomic.conf.example slackware-atomic.conf" >&2
+    echo "and set LOCAL_REPO in it." >&2
+    exit 1
+fi
+
+# A value from slackware-atomic.conf, empty if it is not set there.
+conf_value() {
+    ( . "$CONF" > /dev/null 2>&1; eval "printf '%s' \"\${$1:-}\"" ) || true
+}
+
+# ask "question" "choice 1" "choice 2" ...: prints the number picked
+ask() {
+    local q=$1 n i ans
+    shift
+    n=$#
+    echo >&2
+    echo "$q" >&2
+    i=1
+    for c in "$@"; do
+        echo "  $i) $c" >&2
+        i=$((i + 1))
+    done
+    while :; do
+        printf "Choice [1-%d]: " "$n" >&2
+        read -r ans || die "no answer, nothing done"
+        case "$ans" in
+            ''|*[!0-9]*) ;;
+            *) [ "$ans" -ge 1 ] && [ "$ans" -le "$n" ] && { echo "$ans"; return; } ;;
+        esac
+    done
+}
+
+TOOL=ImmutableSlack
+case $(ask "Full build or update image?" "full build (disk image to boot or write to a disk)" "update image (for atomic-update on a running system)") in
+    1) KIND=full ;;
+    2) KIND=update ;;
+esac
+
+ARCH=x86_64
+REPO_DIR=$(conf_value LOCAL_REPO)
+if [ -n "$(conf_value LOCAL_REPO_I686)" ]; then
+    case $(ask "Architecture?" "x86_64 (LOCAL_REPO)" "i686 (LOCAL_REPO_I686)") in
+        1) ARCH=x86_64 ;;
+        2) ARCH=i686; REPO_DIR=$(conf_value LOCAL_REPO_I686) ;;
+    esac
+fi
+
+ENV_ARGS=(CLEAN_ENV=1)
+if [ "$TOOL" = ImmutableSlack ]; then
+    BUILDER=immutableslack.sh
+    case $(ask "Profile?" "minimal (CLI, server)" "desktop (all series, 30 GB slots by default)" "eac (the desktop for Fortnite: CachyOS EAC kernel, NVIDIA; UEFI only)") in
+        1) WHAT=minimal ;;
+        2) WHAT=desktop ;;
+        3) WHAT=eac ;;
+    esac
+    ENV_ARGS+=(PROFILE=$WHAT)
+    if [ "$KIND" = update ]; then
+        OUT=output_update
+        ENV_ARGS+=(ONLY_ROOT_IMG=1)
+    else
+        OUT=output_immutableslack
+    fi
+fi
+
+# No default passwords (the builder would stop later; better before):
+if [ -z "$(conf_value ROOT_PASS)" ] && [ -z "$(conf_value ROOT_AUTHORIZED_KEYS)" ]; then
+    die "there is no default root password: set ROOT_PASS or ROOT_AUTHORIZED_KEYS in $CONF"
+fi
+if [ "$TOOL" = ImmutableSlack ] && [ "$WHAT" != minimal ] && [ -z "$(conf_value USER_PASS)" ]; then
+    die "the desktop user has no default password: set USER_PASS in $CONF"
+fi
+
+TOOL_DIR="$REPO/$TOOL"
+[ "$WHAT:$ARCH" != eac:i686 ] || die "the eac profile is x86_64 only"
+if [ "$ARCH" = i686 ]; then
+    # output_immutableslack -> output_i686,
+    # output_update -> output_update_i686:
+    case "$OUT" in
+        output_update) OUT=output_update_i686 ;;
+        *) OUT=output_i686 ;;
+    esac
+    ENV_ARGS+=("LOCAL_REPO=$REPO_DIR" "CUSTOM_DIR=$TOOL_DIR/custom_i686")
+fi
+# Each build gets its own folder (date, time, kind), so no build
+# overwrites another; latest-<kind> points to the newest, and the 3
+# newest of each kind are kept (the older ones are removed after a good
+# build).
+RUN="$(date +%Y%m%d-%H%M%S)-$WHAT"
+OUT_DIR="$TOOL_DIR/$OUT/$RUN"
+# Slot size per profile, the same for full builds and update images.
+# The old names applied to every profile at once: refuse them.
+for old in UPDATE_SLOT_MB UPDATE_SLOT_MB_I686; do
+    if [ -n "$(conf_value $old)" ]; then
+        die "$old in $CONF is replaced by SLOT_MB_DESKTOP and SLOT_MB_MINIMAL (with _I686 for i686); rename it, see slackware-atomic.conf.example"
+    fi
+done
+case "$TOOL:$WHAT" in
+    ImmutableSlack:desktop|ImmutableSlack:eac) SLOT_VAR=SLOT_MB_DESKTOP ;;
+    *) SLOT_VAR=SLOT_MB_MINIMAL ;;
+esac
+if [ "$ARCH" = i686 ]; then SLOT_VAR=${SLOT_VAR}_I686; fi
+SLOT_SHOWN="builder default ($SLOT_VAR not set)"
+SLOT_MB=$(conf_value $SLOT_VAR)
+if [ -n "$SLOT_MB" ]; then
+    case "$SLOT_MB" in
+        *[!0-9]*) die "$SLOT_VAR in $CONF must be a number of MB, not '$SLOT_MB'" ;;
+    esac
+    ENV_ARGS+=("ROOT_PART_MB=$SLOT_MB")
+    SLOT_SHOWN="$SLOT_MB MB ($SLOT_VAR)"
+fi
+# EAC full build: slot B can be small, for a disk that gets no updates
+if [ "$WHAT:$KIND" = eac:full ]; then
+    SLOT_B_MB=$(conf_value EAC_SLOT_B_MB)
+    if [ -n "$SLOT_B_MB" ]; then
+        case "$SLOT_B_MB" in
+            *[!0-9]*) die "EAC_SLOT_B_MB in $CONF must be a number of MB, not '$SLOT_B_MB'" ;;
+        esac
+        ENV_ARGS+=("SLOT_B_MB=$SLOT_B_MB")
+        SLOT_SHOWN="$SLOT_SHOWN, slot B only $SLOT_B_MB MB (EAC_SLOT_B_MB): this disk cannot get updates"
+    fi
+fi
+ENV_ARGS+=(OUT_DIR=$OUT_DIR)
+LOG="/tmp/atomic-build-$TOOL-$ARCH-$WHAT-$KIND-$(date +%Y%m%d-%H%M%S).log"
+
+[ -x "$TOOL_DIR/$BUILDER" ] || die "$TOOL_DIR/$BUILDER not found or not executable (chmod +x)"
+
+pw="not set (key only, no root password)"
+[ -n "$(conf_value ROOT_PASS)" ] && pw="set in slackware-atomic.conf"
+keys="none"
+[ -n "$(conf_value ROOT_AUTHORIZED_KEYS)" ] && keys="$(conf_value ROOT_AUTHORIZED_KEYS)"
+
+echo
+echo "=================================================================="
+echo " $TOOL, $KIND build, $WHAT, $ARCH"
+echo " Builder:   $TOOL/$BUILDER"
+echo " Output:    $TOOL/$OUT/$RUN/"
+echo " Log:       $LOG"
+echo " Tree:      $REPO_DIR"
+if [ "$ARCH" = i686 ]; then
+    echo " Extra packages: $TOOL/custom_i686/"
+fi
+echo " Slot size: $SLOT_SHOWN"
+if [ "$KIND" = update ]; then
+    echo "   (must be the slot size of the system that gets the update)"
+fi
+echo " Root password: $pw"
+echo " Root ssh key:  $keys"
+srp=$(conf_value SSH_ROOT_PASSWORD)
+echo " Root ssh with password: ${srp:-no (default)}"
+if [ "$TOOL" = ImmutableSlack ] && [ "$WHAT" != minimal ]; then
+    du=$(conf_value DEFAULT_USER)
+    echo " Desktop user: ${du:-slackuser (default)}, password set in slackware-atomic.conf"
+fi
+echo "=================================================================="
+old=$(compgen -G "$TOOL_DIR/$OUT/[0-9]*-$WHAT" | wc -l || true)
+if [ "$old" -ge 3 ]; then
+    echo "$TOOL/$OUT/ has $old builds of $WHAT; after a good build only the 3 newest are kept."
+fi
+printf "Start? [yes/no]: "
+read -r ans || ans=no
+[ "$ans" = yes ] || die "nothing done"
+
+# eac: CachyOS's signed kernel and modules, fetched as the owner of the
+# repository (the script refuses root), for the NVIDIA driver in eac/nvidia/.
+if [ "$WHAT" = eac ]; then
+    RUNS=("$REPO"/eac/nvidia/NVIDIA-Linux-x86_64-*.run)
+    [ ${#RUNS[@]} -eq 1 ] && [ -f "${RUNS[0]}" ] || die "expected one NVIDIA-Linux-x86_64-VERSION.run in eac/nvidia/: run ./eac/get-files as your user"
+    NV=${RUNS[0]##*-x86_64-}
+    NV=${NV%.run}
+    FETCH_USER=${SUDO_USER:-$(stat -c %U "$REPO")}
+    [ "$FETCH_USER" != root ] || die "the repository belongs to root: chown it to your user (fetch-cachyos-eac does not run as root)"
+    INFO="$REPO/eac/eac-boot/staging/EAC-STAGING-INFO"
+    if ! su "$FETCH_USER" -s /bin/bash -c "EAC_NVIDIA=yes EAC_NVIDIA_VERSION='$NV' '$REPO/eac/eac-boot/fetch-cachyos-eac'" < /dev/null; then
+        echo
+        grep -qx "NVIDIA_VERSION=$NV" "$INFO" 2>/dev/null ||
+            die "CachyOS's files for NVIDIA $NV could not be fetched (see above), and there are none from before"
+        echo "The files from before are still here, for the same driver:"
+        sed 's/^/  /' "$INFO"
+        printf "Build with them? [yes/no]: "
+        read -r ans || ans=no
+        [ "$ans" = yes ] || die "nothing done"
+    fi
+fi
+
+cd "$TOOL_DIR"
+set +e
+env "${ENV_ARGS[@]}" "./$BUILDER" 2>&1 | tee "$LOG"
+rc=${PIPESTATUS[0]}
+set -e
+if [ "$rc" -ne 0 ]; then
+    echo
+    die "the build failed (exit $rc). Log: $LOG"
+fi
+
+# The output (and the log) go to the user who owns the repository, so
+# that qemu-boot works without root. Under sudo: the user who ran sudo.
+OWNER=${SUDO_USER:-$(stat -c %U "$REPO")}
+if [ -n "$OWNER" ] && [ "$OWNER" != root ]; then
+    chown -R "$OWNER:" "$OUT_DIR" "$LOG"
+fi
+
+ln -sfn "$RUN" "$TOOL_DIR/$OUT/latest-$WHAT"
+[ -n "$OWNER" ] && [ "$OWNER" != root ] && chown -h "$OWNER:" "$TOOL_DIR/$OUT/latest-$WHAT"
+ls -1d "$TOOL_DIR/$OUT"/[0-9]*-"$WHAT" | sort | head -n -3 | while read -r d; do
+    case "$d" in
+        "$TOOL_DIR/$OUT"/[0-9]*-"$WHAT")
+            [ -L "$d" ] || { rm -rf -- "$d"; echo "Removed an older build: ${d#$REPO/}"; } ;;
+    esac
+done
+
+echo
+echo "Done. Log: $LOG"
+echo "Output: $TOOL/$OUT/$RUN/ (also $TOOL/$OUT/latest-$WHAT)"
+if [ "$KIND" = update ]; then
+    echo "Send it to a running system: ./atomic send   (as your user)"
+    echo "Or publish it for slack-atomic update: ./atomic publish"
+else
+    echo "Boot it in QEMU: ./atomic test   (as your user)"
+fi

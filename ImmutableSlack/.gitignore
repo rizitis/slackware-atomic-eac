@@ -1,0 +1,10 @@
+# Downloaded or built here, not part of the repository
+work_immutableslack/
+output_immutableslack/
+output_update/
+output_i686/
+output_update_i686/
+custom_i686/
+custom_pkgs/*.t?z
+custom_pkgs/users.sh
+*.log

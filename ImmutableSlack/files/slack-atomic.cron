@@ -1,0 +1,7 @@
+#!/bin/sh
+# Daily update from the server, for MODE=auto in /etc/atomic-pull.conf.
+# With MODE=manual (the default) it does nothing. Without a terminal
+# slack-atomic update asks nothing.
+# Log: /var/log/atomic-pull.log
+[ -x /usr/sbin/slack-atomic ] && /usr/sbin/slack-atomic update < /dev/null
+exit 0

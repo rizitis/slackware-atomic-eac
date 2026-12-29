@@ -1,0 +1,42 @@
+#!/bin/bash
+#
+# eac-desktop: Xfce on Wayland without a login screen.
+#
+#   eac-desktop USER   by init (/etc/inittab, runlevel 4): logs USER in on
+#                      tty7 without a password
+#   eac-desktop        by that login (/etc/profile.d/zz-eac-desktop.sh):
+#                      starts the desktop
+#
+# When the desktop ends (Log out), init starts it again. A console login
+# with a password is on tty6 (Ctrl-Alt-F6).
+
+if [ -n "$1" ]; then
+  # labwc can take the screen only from the terminal that is shown:
+  chvt 7
+  exec /sbin/agetty --autologin "$1" --noclear --noissue tty7 linux
+fi
+
+# Without a password at login nothing opens the keyring, and Epic's launcher
+# cannot keep its sign-in. Make one that has no password: it is always open,
+# and what is in it is not encrypted. An existing one is left as it is.
+K=$HOME/.local/share/keyrings
+if [ ! -e "$K/default" ]; then
+  mkdir -p -m 700 "$K"
+  printf '%s\n' '[keyring]' 'display-name=Default keyring' 'ctime=0' 'mtime=0' \
+    'lock-on-idle=false' 'lock-after=false' > "$K/Default_keyring.keyring"
+  printf 'Default_keyring' > "$K/default"
+  chmod 600 "$K/Default_keyring.keyring" "$K/default"
+fi
+
+LOG=$HOME/.cache/eac-desktop.log
+mkdir -p "$HOME/.cache"
+SECONDS=0
+startxfce4 --wayland > "$LOG" 2>&1
+if [ $SECONDS -lt 10 ]; then
+  echo
+  echo "The desktop did not start. The end of $LOG:"
+  tail -n 15 "$LOG"
+  echo
+  echo "Trying again in 20 seconds. Console login: Ctrl-Alt-F6"
+  sleep 20
+fi

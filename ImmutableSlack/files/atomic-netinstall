@@ -1,0 +1,235 @@
+#!/bin/bash
+#
+# atomic-netinstall: install a whole disk image from a web server on a
+# disk of this machine. For disk images published with
+# atomic-publish-update --disk. Meant to run from a NanoSlack booted from
+# the network (or a USB stick), as root.
+#
+#   atomic-netinstall URL DISK [--update-url URL2]
+#
+#   URL    the directory of the published disk image, e.g.
+#          http://server/updates/slackware-eac-x86_64-disk/
+#   DISK   the whole disk to write, e.g. /dev/sda. EVERYTHING on it is lost.
+#   URL2   where the installed system gets its updates (URL= in its
+#          /etc/atomic-pull.conf). Default: URL without "-disk" at the end.
+#
+# Checked before anything is written: the minisign signature of
+# update.sum (public key /usr/share/slackware-atomic/update.pub), that the
+# signed name is the last part of URL, that DISK is a whole disk, not
+# mounted, not the disk this system runs from, and big enough; and the
+# disk name must be typed. The disk is then discarded (blkdiscard; on a
+# disk that cannot discard this is skipped), and only the ranges of the
+# block map (update.map, signed through update.sum) are written: the used
+# blocks of each ext4 partition, the other partitions and the GPT whole.
+# Those ranges are read back from DISK and checked against the signed
+# sum, and each ext4 with e2fsck -fn (read only). Then the backup GPT is
+# moved to the end of the disk, and for ImmutableSlack (SLACK_PERSIST)
+# /persist is grown to the end and gets /etc/atomic-pull.conf with URL2.
+
+set -euo pipefail
+PATH=/usr/sbin:/sbin:/usr/bin:/bin
+
+DATA=/usr/share/slackware-atomic
+PUBKEY=$DATA/update.pub
+. $DATA/atomic-map.sh
+
+die() { echo "slack-atomic install: $*" >&2 ; exit 1 ; }
+
+[ "$(id -u)" = 0 ] || die "must be run as root"
+UPDATE_URL=""
+ARGS=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --update-url) [ $# -ge 2 ] || die "--update-url needs a URL" ; UPDATE_URL=$2 ; shift 2 ;;
+    -*) die "unknown option $1" ;;
+    *) ARGS+=("$1") ; shift ;;
+  esac
+done
+[ ${#ARGS[@]} -eq 2 ] ||
+  die "usage: slack-atomic install (asks)"
+URL=${ARGS[0]}
+DEV=${ARGS[1]}
+case "$URL" in
+  http://*|https://*) ;;
+  *) die "URL must start with http:// or https://" ;;
+esac
+case "$URL" in
+  */) ;;
+  *) URL="$URL/" ;;
+esac
+NAME=$(basename "$URL")
+case "$NAME" in
+  ""|*[!A-Za-z0-9._-]*) die "cannot take a name from $URL" ;;
+esac
+if [ -z "$UPDATE_URL" ]; then
+  case "$NAME" in
+    *-disk) UPDATE_URL="${URL%-disk/}/" ;;
+  esac
+fi
+
+[ -f $PUBKEY ] || die "$PUBKEY not found: this image was built without UPDATE_PUBKEY"
+for t in curl minisign zstd dd lsblk blockdev blkid partx sgdisk sha512sum sha256sum dumpe2fs e2fsck; do
+  command -v $t > /dev/null || die "$t not found"
+done
+
+# The disk: a whole disk, not mounted, not the one this system runs from.
+[ -b "$DEV" ] || die "$DEV is not a block device"
+[ "$(lsblk -dno TYPE "$DEV")" = disk ] || die "$DEV is not a whole disk (give e.g. /dev/sda, not /dev/sda1)"
+if lsblk -nro MOUNTPOINT "$DEV" | grep -q .; then
+  lsblk -o NAME,SIZE,LABEL,MOUNTPOINTS "$DEV"
+  die "something on $DEV is mounted: unmount it first"
+fi
+disk_of() { lsblk -no PKNAME "$1" 2> /dev/null | head -n 1 ; }
+for src in /run/initramfs/livedev "$(findmnt -no SOURCE / 2> /dev/null || true)"; do
+  [ -b "$src" ] || continue
+  d=$(disk_of "$(readlink -f "$src")")
+  [ -n "$d" ] || d=$(basename "$(readlink -f "$src")")
+  [ "/dev/$d" != "$(readlink -f "$DEV")" ] || die "$DEV holds the running system"
+done
+
+TMP=$(mktemp -d /tmp/atomic-netinstall.XXXXXX)
+MNT=""
+cleanup() {
+  [ -n "$MNT" ] && umount "$MNT" 2> /dev/null || true
+  rm -rf "$TMP"
+}
+trap cleanup EXIT
+
+get() {
+  curl -fsS --retry 3 --connect-timeout 10 -o "$TMP/$1" "$URL$1" ||
+    die "cannot get $URL$1"
+}
+get update.sum
+get update.sum.minisig2
+TC=$(minisign -V -Q -p $PUBKEY -m "$TMP/update.sum" -x "$TMP/update.sum.minisig2") ||
+  die "the signature of update.sum is not good: nothing done"
+read -r tag tname tbuild trest <<< "$TC"
+[ "$tag" = atomic ] && [ -z "${trest:-}" ] || die "unexpected signed comment: $TC"
+SIGNED_NAME=${tname#name=}
+SIGNED_BUILD=${tbuild#build=}
+case "$SIGNED_BUILD" in
+  ""|*[!0-9]*) die "unexpected signed comment: $TC" ;;
+esac
+[ "$SIGNED_NAME" = "$NAME" ] ||
+  die "the server has a signed image for '$SIGNED_NAME', not '$NAME': nothing done"
+SUM=$(sed -n 1p "$TMP/update.sum")
+IMG_BYTES=$(sed -n 's/^size=//p' "$TMP/update.sum")
+case "$IMG_BYTES" in
+  ""|*[!0-9]*) die "the disk image on the server is in an older format (no block map): publish it again with ./atomic publish, a whole disk image" ;;
+esac
+MAP_SUM=$(sed -n 's/^map=//p' "$TMP/update.sum")
+[ -n "$MAP_SUM" ] ||
+  die "the disk image on the server is in an older format (no block map): publish it again with ./atomic publish, a whole disk image"
+get update.map
+[ "$(sha512sum < "$TMP/update.map" | cut -d ' ' -f 1)" = "$MAP_SUM" ] ||
+  die "update.map does not match the signed update.sum: nothing done"
+am_check "$TMP/update.map" "$IMG_BYTES" || die "update.map is not a good map for an image of $IMG_BYTES bytes"
+case ${#SUM} in
+  128) SUMTOOL=sha512sum ;;
+  64) SUMTOOL=sha256sum ;;
+  *) die "update.sum does not hold a sha512 or sha256 sum" ;;
+esac
+DEV_BYTES=$(blockdev --getsize64 "$DEV")
+[ "$DEV_BYTES" -ge "$IMG_BYTES" ] ||
+  die "$DEV ($((DEV_BYTES / 1024 / 1024)) MB) is smaller than the image ($((IMG_BYTES / 1024 / 1024)) MB)"
+
+DNAME=$(basename "$DEV")
+echo
+echo "=================================================================="
+echo " Image:   $NAME, built $(date -d @"$SIGNED_BUILD" '+%F %T')"
+echo " Size:    $((IMG_BYTES / 1024 / 1024)) MB   Signature good."
+echo " From:    $URL"
+echo " Disk:    $DEV   $(lsblk -dno SIZE "$DEV" | tr -d ' ')  $(lsblk -dno MODEL "$DEV" | sed 's/ *$//')  ($(lsblk -dno TRAN "$DEV"))"
+if [ -n "$UPDATE_URL" ]; then
+  echo " Updates: $UPDATE_URL"
+else
+  echo " Updates: none set (the name does not end in -disk; use --update-url)"
+fi
+echo "=================================================================="
+lsblk -o NAME,SIZE,FSTYPE,LABEL "$DEV"
+echo
+echo "EVERYTHING on $DEV is lost."
+printf "Type the disk name (%s) to write: " "$DNAME"
+read -r ans || ans=""
+[ "$ans" = "$DNAME" ] || die "nothing done"
+
+# Discard the whole disk first: what was on it is not left in the blocks
+# the image does not write. Not every disk can (most HDDs and USB sticks
+# cannot); then the old data stays in the free blocks, never read.
+if command -v blkdiscard > /dev/null && blkdiscard -f "$DEV" 2> /dev/null; then
+  echo "=== $DEV discarded"
+else
+  echo "=== $DEV cannot discard: the old data stays in the free blocks (never read)"
+fi
+
+DATA_MB=$(( $(am_bytes "$TMP/update.map") / 1024 / 1024 ))
+echo "=== Writing $DEV ($DATA_MB MB of the image's $((IMG_BYTES / 1024 / 1024)) MB)"
+# No --retry: a retry would send the image again into the same pipe.
+set +e
+curl -fS --progress-bar --connect-timeout 10 "${URL}update.data.zst" | zstd -q -dc |
+  am_write "$DEV" "$TMP/update.map"
+rc=("${PIPESTATUS[@]}")
+set -e
+[ "${rc[0]}" -eq 0 ] || die "the download failed (curl exit ${rc[0]}): $DEV is not usable, run slack-atomic install again"
+[ "${rc[1]}" -eq 0 ] && [ "${rc[2]}" -eq 0 ] || die "writing failed (zstd ${rc[1]}, write ${rc[2]}): $DEV is not usable"
+
+echo "=== Checking $DEV against the signed sum ($SUMTOOL, $DATA_MB MB)"
+GOT=$(am_sum "$DEV" "$TMP/update.map" $SUMTOOL)
+[ "$GOT" = "$SUM" ] || die "the sum of what was written does not match: $DEV is not usable, run slack-atomic install again"
+echo "Sum good."
+echo "=== Checking the filesystems on $DEV (e2fsck -fn, changes nothing)"
+am_fsck "$DEV" || die "the filesystem check failed: $DEV is not usable, run slack-atomic install again"
+
+part() {
+  case "$DEV" in
+    *[0-9]) echo "${DEV}p$1" ;;
+    *) echo "$DEV$1" ;;
+  esac
+}
+# Move the backup GPT from the end of the image to the end of the disk,
+# give the disk and its partitions new random GUIDs (the image's are the
+# same on every disk written from it, and GRUB boots a slot by its
+# partition GUID), and make the kernel read the new table.
+sgdisk -e "$DEV" > /dev/null
+sgdisk -G "$DEV" > /dev/null
+partx -u "$DEV" 2> /dev/null || true
+udevadm settle 2> /dev/null || true
+
+P4=$(part 4)
+LABEL4=$(blkid -p -s PART_ENTRY_NAME -o value "$P4" 2> /dev/null || true)
+if [ "$LABEL4" = SLACK_PERSIST ]; then
+  for t in parted e2fsck resize2fs; do
+    command -v $t > /dev/null || die "$t not found (needed to grow /persist); the disk boots, /persist keeps its size"
+  done
+  echo "=== Growing /persist to the end of $DEV"
+  parted -s "$DEV" resizepart 4 100%
+  partx -u "$DEV" 2> /dev/null || true
+  udevadm settle 2> /dev/null || true
+  e2fsck -f -p "$P4" || [ $? -le 1 ] || die "e2fsck of $P4 failed"
+  resize2fs "$P4" || die "resize2fs of $P4 failed"
+  if [ -n "$UPDATE_URL" ]; then
+    MNT=$TMP/persist
+    mkdir -p "$MNT"
+    mount -t ext4 "$P4" "$MNT"
+    mkdir -p "$MNT/overlay/etc_upper"
+    if [ -f /etc/atomic-pull.conf ]; then
+      sed "s|^URL=.*|URL=$UPDATE_URL|" /etc/atomic-pull.conf > "$MNT/overlay/etc_upper/atomic-pull.conf"
+    else
+      printf 'URL=%s\nMODE=manual\nAUTO_REBOOT=no\n' "$UPDATE_URL" > "$MNT/overlay/etc_upper/atomic-pull.conf"
+    fi
+    chmod 0644 "$MNT/overlay/etc_upper/atomic-pull.conf"
+    umount "$MNT"
+    MNT=""
+    echo "Updates set in /etc/atomic-pull.conf: URL=$UPDATE_URL, MODE=manual"
+  fi
+elif [ "$LABEL4" = NANO_CFG ]; then
+  echo "NanoSlack disk: NANO_CFG keeps its size; no atomic-pull.conf written (it would need slack-atomic savecfg)."
+else
+  echo "WARNING: partition 4 of $DEV ($P4) not found or not SLACK_PERSIST: /persist not grown, no atomic-pull.conf written." >&2
+fi
+
+echo
+lsblk -o NAME,SIZE,LABEL,PARTLABEL "$DEV"
+echo
+echo "Done. Boot from $DEV: if the machine boots from the network first,"
+echo "pick the disk in its boot menu or change the boot order."

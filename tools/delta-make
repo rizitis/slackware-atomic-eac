@@ -1,0 +1,143 @@
+#!/usr/bin/env python3
+#
+# tools/delta-make: the delta from one slot image to the next, for
+# ./atomic publish (tools/publish).
+#
+#   tools/delta-make BASE BASEMAP NEW NEWMAP OUTDIR
+#
+#   BASE, BASEMAP  the image the clients run now (the one on the server)
+#                  and its block map
+#   NEW, NEWMAP    the image to publish and its block map
+#   OUTDIR         gets recipe.zst and data.zst
+#
+# Files that did not change between two builds keep their content, but
+# not their place: every build is a new filesystem. So each 4K block of
+# NEW is looked for anywhere in the used blocks of BASE (by its BLAKE2b
+# hash). The recipe says, in the order of NEWMAP, where each run of the
+# new data comes from: L (BASE, at an offset), D (data.zst) or Z (zeros).
+# On the client atomic-delta reads L from the running slot.
+#
+# The superblocks and group descriptors of BASE are never used: on the
+# client e2label changed them (SLACK_ROOT_NEW -> SLACK_ROOT_A or B), so
+# the slot no longer has them as in the image.
+
+import hashlib
+import os
+import re
+import subprocess
+import sys
+
+BS = 4096
+ZERO = bytes(BS)
+
+
+def die(msg):
+    sys.stderr.write("delta-make: %s\n" % msg)
+    sys.exit(1)
+
+
+def ranges(mapfile):
+    with open(mapfile) as m:
+        for line in m:
+            o, l = line.split()
+            yield int(o), int(l)
+
+
+def blocks(img, mapfile):
+    with open(img, "rb") as f:
+        for o, l in ranges(mapfile):
+            f.seek(o)
+            while l > 0:
+                buf = f.read(min(l, 4 << 20))
+                if not buf:
+                    die("%s is shorter than its map" % img)
+                for i in range(0, len(buf), BS):
+                    yield o + i, buf[i:i + BS]
+                o += len(buf)
+                l -= len(buf)
+
+
+def h(b):
+    return hashlib.blake2b(b, digest_size=16).digest()
+
+
+def changed_by_e2label(img):
+    """Byte offsets of the superblock and group descriptor blocks."""
+    out = subprocess.run(["dumpe2fs", img], stdout=subprocess.PIPE,
+                         stderr=subprocess.DEVNULL, check=True).stdout.decode()
+    m = re.search(r"^Block size:\s+(\d+)", out, re.M)
+    if not m or int(m.group(1)) != BS:
+        die("%s: block size is not %d" % (img, BS))
+    skip = set()
+    for b in re.findall(r"superblock at (\d+)", out):
+        skip.add(int(b) * BS)
+    for a, b in re.findall(r"(?:Group descriptors|Reserved GDT blocks) at (\d+)-(\d+)", out):
+        for x in range(int(a), int(b) + 1):
+            skip.add(x * BS)
+    # The primary superblock is in block 0 (at byte 1024).
+    skip.add(0)
+    return skip
+
+
+def main():
+    if len(sys.argv) != 6:
+        die("usage: delta-make BASE BASEMAP NEW NEWMAP OUTDIR")
+    base, basemap, new, newmap, outdir = sys.argv[1:6]
+    os.makedirs(outdir, exist_ok=True)
+
+    skip = changed_by_e2label(base)
+    pool = {}
+    for off, b in blocks(base, basemap):
+        if len(b) == BS and b != ZERO and off not in skip:
+            pool.setdefault(h(b), off)
+
+    data = open(os.path.join(outdir, "data.zst"), "wb")
+    zd = subprocess.Popen(["zstd", "-q", "-T0", "-10", "-c"], stdin=subprocess.PIPE, stdout=data)
+    rec = open(os.path.join(outdir, "recipe.zst"), "wb")
+    zr = subprocess.Popen(["zstd", "-q", "-T0", "-10", "-c"], stdin=subprocess.PIPE, stdout=rec)
+
+    kind = None   # "L", "D" or "Z" of the open run
+    start = 0     # L: offset in BASE where the run starts
+    length = 0
+    total = {"L": 0, "D": 0, "Z": 0}
+    runs = 0
+
+    def flush():
+        nonlocal runs
+        if not kind:
+            return
+        line = "L %d %d\n" % (start, length) if kind == "L" else "%s %d\n" % (kind, length)
+        zr.stdin.write(line.encode())
+        total[kind] += length
+        runs += 1
+
+    for _, b in blocks(new, newmap):
+        if b == ZERO[:len(b)]:
+            k, src = "Z", None
+        else:
+            src = pool.get(h(b)) if len(b) == BS else None
+            if src is not None:
+                k = "L"
+            else:
+                k = "D"
+                zd.stdin.write(b)
+        if k == kind and (k != "L" or src == start + length):
+            length += len(b)
+        else:
+            flush()
+            kind, length = k, len(b)
+            start = src if k == "L" else 0
+    flush()
+
+    for z, f in ((zd, data), (zr, rec)):
+        z.stdin.close()
+        if z.wait() != 0:
+            die("zstd failed")
+        f.close()
+    M = 1024 * 1024
+    print("Delta: %d MB from the old build, %d MB new (%d MB compressed), %d MB zeros, %d runs"
+          % (total["L"] // M, total["D"] // M,
+             os.path.getsize(os.path.join(outdir, "data.zst")) // M, total["Z"] // M, runs))
+
+
+main()

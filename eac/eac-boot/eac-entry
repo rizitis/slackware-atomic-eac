@@ -1,0 +1,103 @@
+#!/bin/bash
+# eac-entry: find, start or reorder the "Slackware EAC" firmware boot entry.
+#
+#   ./eac-entry show                which entry it is, and the boot order
+#   ./eac-entry reboot              start it on the next boot only, then reboot
+#   ./eac-entry add-to-order        put it second in the boot order (your boot loader stays first)
+#   ./eac-entry remove-from-order   take it out of the boot order again
+#
+# All but "show" need root. Add --dry-run as a second word to print the command instead of running it.
+set -euo pipefail
+export LC_ALL=C PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+LOADER='\EFI\cachyos-eac\systemd-bootx64.efi'
+STATE=/var/lib/eac-slackware/state
+
+die() { echo "Error: $*" >&2; exit 1; }
+
+action=${1:-show}
+dry=0
+if [ "${2:-}" = --dry-run ]; then dry=1; fi
+run() {
+    echo "+ $*"
+    if [ "$dry" -eq 0 ]; then "$@"; fi
+}
+
+command -v efibootmgr >/dev/null || die "efibootmgr is not installed."
+listing=$(efibootmgr) || die "Could not read the firmware boot entries."
+# The entry is told apart by the partition it names as well as by the file: the
+# same file name on another partition (a second installation, a disk that was
+# replaced) is a different entry. install-eac-boot records the partition; for an
+# installation made before it did, the mounted EFI partition is asked.
+partuuid=$(sed -n 's/^ESP_PARTUUID=//p' "$STATE" 2>/dev/null || true)
+if [ -z "$partuuid" ]; then
+    esp=${EAC_ESP:-$(sed -n 's/^ESP=//p' "$STATE" 2>/dev/null || true)}
+    esp=${esp:-/boot/efi}
+    if [ "$(findmnt -no TARGET --target "$esp" 2>/dev/null || true)" = "$esp" ]; then
+        partuuid=$(lsblk -no PARTUUID "$(findmnt -no SOURCE "$esp")" 2>/dev/null | head -1 || true)
+    fi
+fi
+[[ "$partuuid" =~ ^[0-9A-Fa-f]{8}-([0-9A-Fa-f]{4}-){3}[0-9A-Fa-f]{12}$ ]] || partuuid=""
+
+by_file=$(printf '%s\n' "$listing" | grep -i -F "$LOADER" || true)
+matching=$by_file
+if [ -n "$partuuid" ]; then
+    matching=$(printf '%s\n' "$by_file" | grep -i -F "$partuuid" || true)
+fi
+numbers=$(printf '%s\n' "$matching" | sed -n 's/^Boot\([0-9A-Fa-f]\{4\}\).*/\1/p')
+# EAC_ENTRY names the entry to use; it is for the cases below and for testing.
+number=${EAC_ENTRY:-$(printf '%s\n' "$numbers" | head -1)}
+order=$(printf '%s\n' "$listing" | sed -n 's/^BootOrder: //p')
+if [ -z "$number" ] && [ -n "$by_file" ]; then
+    die "The firmware has an entry for the EAC boot manager, but on another partition than the one this installation uses. Run install-eac-boot to create the entry for this one."
+fi
+[ -n "$number" ] || die "There is no Slackware EAC boot entry yet. Run install-eac-boot first."
+[[ "$number" =~ ^[0-9A-Fa-f]{4}$ ]] || die "Unexpected entry number: $number"
+if [ -z "${EAC_ENTRY:-}" ] && [ -z "$partuuid" ] && [ "$(printf '%s\n' "$numbers" | grep -c .)" -gt 1 ]; then
+    die "Several firmware entries start the EAC boot manager ($(printf '%s\n' "$numbers" | paste -sd' ' -)), and the partition of this installation could not be determined. Name the one to use, for example: EAC_ENTRY=$number $0 $action"
+fi
+
+# The boot order without our entry, as a comma-separated list.
+others=$(printf '%s\n' "$order" | tr ',' '\n' | grep -v -i -x "$number" | paste -sd, - || true)
+
+need_root() {
+    if [ "$dry" -eq 0 ] && [ "$(id -u)" -ne 0 ]; then die "Run this as root."; fi
+}
+
+case "$action" in
+    show)
+        echo "Slackware EAC is Boot$number"
+        echo "Boot order: ${order:-unknown}"
+        if printf '%s\n' "$order" | tr ',' '\n' | grep -q -i -x "$number"; then
+            echo "It is in the boot order."
+        else
+            echo "It is not in the boot order, so the firmware never starts it by itself."
+        fi
+        ;;
+    reboot)
+        need_root
+        run efibootmgr --quiet --bootnext "$number"
+        echo "The next start, and only that one, uses Slackware EAC. Rebooting in 5 seconds (Ctrl+C cancels)."
+        if [ "$dry" -eq 0 ]; then
+            sleep 5
+            reboot
+        fi
+        ;;
+    add-to-order)
+        need_root
+        first=${others%%,*}
+        rest=${others#"$first"}
+        rest=${rest#,}
+        [ -n "$first" ] || die "The boot order is empty; not changing it."
+        run efibootmgr --quiet --bootorder "$first,$number${rest:+,$rest}"
+        ;;
+    remove-from-order)
+        need_root
+        [ -n "$others" ] || die "Slackware EAC is the only entry in the boot order; not removing it."
+        run efibootmgr --quiet --bootorder "$others"
+        ;;
+    *)
+        echo "Usage: $0 {show|reboot|add-to-order|remove-from-order} [--dry-run]" >&2
+        exit 2
+        ;;
+esac

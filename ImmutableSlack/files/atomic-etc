@@ -1,0 +1,190 @@
+#!/bin/bash
+#
+# atomic-etc: show the files you changed in /etc and /opt (on an EAC image
+# also /usr/lib/systemd/system, where Epic's unit files go), and which of
+# them hide a file that a new image changed. Changes nothing.
+#
+#   atomic-etc
+#
+# Your changes are kept in the overlays on /persist
+# (/persist/overlay/etc_upper and opt_upper). A changed file there hides
+# the same file of every later image. For each one atomic-etc compares
+# the running image and, if it can be read, the other slot:
+#
+#   - changed between the builds: the image of the two slots differ, so
+#     your copy hides the new version; shown with a diff against the
+#     newer build (before the reboot into a new update, or after it),
+#   - changed by you: the image has the same file in both slots,
+#   - same as the image: your copy is not needed any more,
+#   - deleted by you, and only yours (not in the image).
+#
+# Not shown: passwd, shadow, group and gshadow (rc.immutable adds new
+# users and groups from each image at boot) and files the system makes
+# itself (SKIP below).
+
+set -euo pipefail
+PATH=/usr/sbin:/sbin:/usr/bin:/bin
+
+DATA=/usr/share/slackware-atomic
+. $DATA/atomic-disk.sh
+# motd: rc.S puts the kernel version in it; resolv.conf: dhcpcd;
+# 70-persistent-net.rules: udev (write_net_rules).
+SKIP="etc/passwd etc/passwd- etc/shadow etc/shadow- etc/group etc/group-
+etc/gshadow etc/gshadow- etc/ld.so.cache etc/machine-id etc/adjtime
+etc/udev/hwdb.bin etc/ssh/ssh_host_* etc/motd etc/resolv.conf
+etc/udev/rules.d/70-persistent-net.rules"
+
+die() { echo "slack-atomic etc: $*" >&2 ; exit 1 ; }
+
+[ "$(id -u)" = 0 ] || die "must be run as root"
+[ $# -eq 0 ] || die "usage: slack-atomic etc"
+mountpoint -q /persist || die "/persist is not mounted"
+
+case "$(ad_slot)" in
+  A) CUR=A ; OTHER=B ;;
+  B) CUR=B ; OTHER=A ;;
+  *) die "cannot tell the running slot (/ is not on SLACK_ROOT_A or SLACK_ROOT_B)" ;;
+esac
+
+TMP=$(mktemp -d /tmp/atomic-etc.XXXXXX)
+mkdir "$TMP/run" "$TMP/other"
+cleanup() {
+  umount "$TMP/other" 2> /dev/null || true
+  umount "$TMP/run" 2> /dev/null || true
+  rmdir "$TMP/other" "$TMP/run" "$TMP" 2> /dev/null || true
+}
+trap cleanup EXIT
+
+# The running image without the overlays: a bind mount of / does not
+# take the mounts on top of it.
+mount --bind / "$TMP/run" || die "cannot bind-mount /"
+CUR_BUILD=$(cat "$TMP/run$DATA/build" 2> /dev/null || true)
+
+OTHER_BUILD=
+OTHER_DEV=$(ad_part SLACK_ROOT_$OTHER || true)
+if [ -n "$OTHER_DEV" ] && ! findmnt -n -S "$OTHER_DEV" > /dev/null; then
+  if mount -o ro "$OTHER_DEV" "$TMP/other" 2> /dev/null; then
+    OTHER_BUILD=$(cat "$TMP/other$DATA/build" 2> /dev/null || true)
+  fi
+fi
+case "$CUR_BUILD$OTHER_BUILD" in
+  *[!0-9]*) OTHER_BUILD= ;;
+esac
+[ -n "$CUR_BUILD" ] || OTHER_BUILD=
+
+when() { date -d @"$1" '+%F %T'; }
+
+# Which tree is the newer build (for the diffs):
+NEW=$TMP/run ; NEW_SLOT=$CUR ; OLD=
+if [ -n "$OTHER_BUILD" ] && [ "$OTHER_BUILD" != "$CUR_BUILD" ]; then
+  if [ "$OTHER_BUILD" -gt "$CUR_BUILD" ]; then
+    NEW=$TMP/other ; NEW_SLOT=$OTHER ; OLD=$TMP/run
+  else
+    OLD=$TMP/other
+  fi
+fi
+
+echo "Running slot: $CUR${CUR_BUILD:+, build $(when "$CUR_BUILD")}"
+if [ -n "$OTHER_BUILD" ]; then
+  echo "Other slot:   $OTHER, build $(when "$OTHER_BUILD")"
+else
+  echo "Other slot:   $OTHER, not read (no build found): compared with the running image only"
+fi
+echo
+
+skipped() {
+  local s r=1
+  set -f
+  for s in $SKIP; do
+    # shellcheck disable=SC2053
+    if [[ $1 == $s ]]; then r=0 ; break ; fi
+  done
+  set +f
+  return $r
+}
+
+# Two paths hold the same thing (both missing counts as the same).
+same() {
+  if [ ! -e "$1" ] && [ ! -L "$1" ]; then
+    [ ! -e "$2" ] && [ ! -L "$2" ]
+  elif [ -L "$1" ] || [ -L "$2" ]; then
+    [ -L "$1" ] && [ -L "$2" ] && [ "$(readlink "$1")" = "$(readlink "$2")" ]
+  else
+    [ -f "$1" ] && [ -f "$2" ] && cmp -s "$1" "$2"
+  fi
+}
+exists() { [ -e "$1" ] || [ -L "$1" ]; }
+
+# upper PATH: the copy of PATH (without the first /) on /persist
+upper() {
+  case "$1" in
+    usr/lib/systemd/system/*) echo "/persist/overlay/units_upper/${1#usr/lib/systemd/system/}" ;;
+    *) echo "/persist/overlay/${1%%/*}_upper/${1#*/}" ;;
+  esac
+}
+
+CHECK=() ; MINE=() ; SAME=() ; DELETED=() ; ONLY=()
+for area in etc opt usr/lib/systemd/system; do
+  UP=$(upper "$area/") ; UP=${UP%/}
+  [ -d "$UP" ] || continue
+  while IFS= read -r -d '' p; do
+    rel="$area/$p"
+    skipped "$rel" && continue
+    f="$UP/$p"
+    if [ -c "$f" ] && [ "$(stat -c '%t:%T' "$f")" = "0:0" ]; then
+      exists "$TMP/run/$rel" && DELETED+=("/$rel")
+      continue
+    fi
+    if [ -n "$OLD" ] && ! same "$NEW/$rel" "$OLD/$rel"; then
+      CHECK+=("$rel")
+    elif ! exists "$TMP/run/$rel"; then
+      ONLY+=("/$rel")
+    elif same "$f" "$TMP/run/$rel"; then
+      # the same content but another mode or owner (e.g. chmod +x on an
+      # rc script) is still your change: without the copy it is lost
+      if [ -L "$f" ] || [ "$(stat -c '%a %u %g' "$f")" = "$(stat -c '%a %u %g' "$TMP/run/$rel")" ]; then
+        SAME+=("/$rel")
+      else
+        MINE+=("/$rel (mode or owner)")
+      fi
+    else
+      MINE+=("/$rel")
+    fi
+  done < <(find "$UP" -mindepth 1 \( -type f -o -type l -o -type c \) -printf '%P\0' | sort -z)
+done
+
+list() {
+  local title=$1 ; shift
+  [ $# -gt 0 ] || return 0
+  echo "$title"
+  printf '  %s\n' "$@"
+  echo
+}
+
+if [ ${#CHECK[@]} -gt 0 ]; then
+  echo "Changed between the builds, your copy hides the new version (check these):"
+  for rel in "${CHECK[@]}"; do
+    echo
+    if exists "$NEW/$rel"; then
+      echo "--- /$rel: the build in slot $NEW_SLOT against yours"
+      diff -u --label "slot $NEW_SLOT /$rel" --label "yours /$rel" "$NEW/$rel" "$(upper "$rel")" || true
+    else
+      echo "--- /$rel: not in the build in slot $NEW_SLOT any more"
+    fi
+  done
+  echo
+fi
+if [ -n "$OLD" ]; then
+  list "Changed by you (the image has the same file in both slots):" ${MINE[@]+"${MINE[@]}"}
+else
+  list "Changed by you:" ${MINE[@]+"${MINE[@]}"}
+fi
+list "Same as the image (your copy is not needed any more):" ${SAME[@]+"${SAME[@]}"}
+list "Deleted by you:" ${DELETED[@]+"${DELETED[@]}"}
+list "Only yours (not in the image):" ${ONLY[@]+"${ONLY[@]}"}
+
+if [ $((${#CHECK[@]} + ${#MINE[@]} + ${#SAME[@]} + ${#DELETED[@]} + ${#ONLY[@]})) -eq 0 ]; then
+  echo "No changes of yours in /etc or /opt."
+fi
+echo "Not shown: passwd, shadow, group, gshadow (new users and groups come"
+echo "from each image at boot) and files the system makes itself."

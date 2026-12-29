@@ -1,0 +1,144 @@
+#!/bin/sh
+# Slackware SysVinit controller for Epic Easy Anti-Cheat socket activation.
+# Usage: /etc/rc.d/rc.eac {start|stop|restart|status}
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+umask 022
+CONFIG=/etc/default/easyanticheat_eos
+[ ! -r "$CONFIG" ] || . "$CONFIG"
+: "${EAC_SOCKET_NAME:=easyanticheat_eos}"
+: "${EAC_SOCKET_TYPE:=seqpacket}"
+: "${EAC_DAEMON:=/usr/local/bin/easyanticheat_eos}"
+: "${EAC_DAEMON_ENV:=EAC_MODE_SERVICE=1}"
+: "${EAC_FD_NAME:=easyanticheat_eos.socket}"
+: "${EAC_SERVICE_TYPE:=notify}"
+: "${EAC_NONBLOCKING:=yes}"
+: "${EAC_LIB_DIR:=/usr/local/libexec/eac-sysvinit/lib}"
+: "${EAC_READY_TIMEOUT:=90}"
+: "${EAC_STOP_TIMEOUT:=30}"
+: "${EAC_START_TIMEOUT:=10}"
+: "${EAC_ACTIVATE:=/usr/local/libexec/eac-sysvinit/eac-activate}"
+: "${EAC_PIDFILE:=/var/run/easyanticheat_eos.pid}"
+validate_stop_timeout() {
+    case "$EAC_STOP_TIMEOUT" in
+        ''|*[!0-9]*)
+            echo "Invalid EAC_STOP_TIMEOUT: $EAC_STOP_TIMEOUT (use whole seconds)." >&2
+            return 1
+            ;;
+    esac
+    if [ "${#EAC_STOP_TIMEOUT}" -gt 4 ] ||
+       [ "$EAC_STOP_TIMEOUT" -lt 1 ] ||
+       [ "$EAC_STOP_TIMEOUT" -gt 3600 ]; then
+        echo "EAC_STOP_TIMEOUT must be between 1 and 3600 seconds." >&2
+        return 1
+    fi
+    return 0
+}
+: "${EAC_LOGFILE:=/var/log/easyanticheat_eos.log}"
+is_running() {
+    [ -s "$EAC_PIDFILE" ] || return 1
+    pid=$(cat "$EAC_PIDFILE" 2>/dev/null) || return 1
+    case "$pid" in ''|*[!0-9]*) return 1 ;; esac
+    kill -0 "$pid" 2>/dev/null || return 1
+    # A stale PID can be reused. Only treat our own activation process as running.
+    args=$(ps -p "$pid" -o args= 2>/dev/null) || return 1
+    case "$args" in *"$EAC_ACTIVATE"*) ;; *) return 1 ;; esac
+    return 0
+}
+# What Fortnite and its anti-cheat need and Slackware does not set up at boot.
+# A problem here is only reported, the service starts anyway.
+prepare_system() {
+    # The state of the kernel lockdown and the TPM boot log are read from here
+    grep -q ' /sys/kernel/security securityfs ' /proc/mounts ||
+        mount -t securityfs securityfs /sys/kernel/security ||
+        echo "Could not mount securityfs." >&2
+    # Without nvidia-uvm DirectX 12 does not start and the game freezes
+    # (the image has the driver on every machine, so look for a card first)
+    ! grep -qsx 0x10de /sys/bus/pci/devices/*/vendor ||
+        [ ! -x /usr/bin/nvidia-modprobe ] || /usr/bin/nvidia-modprobe -u -c=0 ||
+        echo "Could not load nvidia-uvm." >&2
+    # With the kernel's default, 65530, the game closes when it leaves a match
+    [ "$(cat /proc/sys/vm/max_map_count)" -ge 1048576 ] ||
+        echo 1048576 > /proc/sys/vm/max_map_count ||
+        echo "Could not raise vm.max_map_count." >&2
+}
+start_service() {
+    prepare_system
+    if is_running; then
+        echo "EAC socket adapter is already running (pid $(cat "$EAC_PIDFILE"))."
+        return 0
+    fi
+    validate_stop_timeout || return 1
+    [ -x "$EAC_ACTIVATE" ] || { echo "Missing executable: $EAC_ACTIVATE" >&2; return 1; }
+    mkdir -p "$(dirname "$EAC_PIDFILE")" || return 1
+    touch "$EAC_LOGFILE" || return 1
+    chmod 0644 "$EAC_LOGFILE" 2>/dev/null || :
+    set -- --socket-name "$EAC_SOCKET_NAME" --socket-type "$EAC_SOCKET_TYPE" \
+        --daemon "$EAC_DAEMON" --fd-name "$EAC_FD_NAME" \
+        --service-type "$EAC_SERVICE_TYPE" --nonblocking "$EAC_NONBLOCKING" \
+        --lib-dir "$EAC_LIB_DIR" --ready-timeout "$EAC_READY_TIMEOUT" --stop-timeout "$EAC_STOP_TIMEOUT"
+    for pair in $EAC_DAEMON_ENV; do set -- "$@" --env "$pair"; done
+    case "$EAC_START_TIMEOUT" in
+        ''|*[!0-9]*) echo "Invalid EAC_START_TIMEOUT: $EAC_START_TIMEOUT" >&2; return 1 ;;
+    esac
+    [ "$EAC_START_TIMEOUT" -gt 0 ] || {
+        echo "EAC_START_TIMEOUT must be greater than zero." >&2
+        return 1
+    }
+
+    log_start=$(wc -l < "$EAC_LOGFILE") || return 1
+    nohup "$EAC_ACTIVATE" "$@" >>"$EAC_LOGFILE" 2>&1 </dev/null &
+    pid=$!
+    echo "$pid" > "$EAC_PIDFILE"
+
+    count=0
+    while :; do
+        # Not is_running: on a slow disk the new process is for a moment
+        # still this script and does not have the adapter's name yet.
+        if ! kill -0 "$pid" 2>/dev/null; then
+            rm -f "$EAC_PIDFILE"
+            echo "EAC socket adapter exited before becoming ready; see $EAC_LOGFILE." >&2
+            return 1
+        fi
+        if tail -n "+$((log_start + 1))" "$EAC_LOGFILE" |
+            grep -Fq "listening on @$EAC_SOCKET_NAME"; then
+            echo "EAC socket adapter is listening (pid $pid)."
+            return 0
+        fi
+        [ "$count" -lt "$EAC_START_TIMEOUT" ] || break
+        sleep 1
+        count=$((count + 1))
+    done
+
+    echo "EAC socket adapter did not become ready within $EAC_START_TIMEOUT seconds." >&2
+    stop_service
+    return 1
+}
+stop_service() {
+    if ! is_running; then rm -f "$EAC_PIDFILE"; echo "EAC socket adapter is not running."; return 0; fi
+    validate_stop_timeout || return 1
+    pid=$(cat "$EAC_PIDFILE")
+    kill -TERM "$pid" 2>/dev/null || :
+    wait_timeout=$((EAC_STOP_TIMEOUT + 10))
+    count=0
+    while is_running && [ "$count" -lt "$wait_timeout" ]; do
+        sleep 1
+        count=$((count + 1))
+    done
+    if is_running; then
+        echo "EAC adapter did not stop within $wait_timeout seconds; leaving it running." >&2
+        return 1
+    fi
+    rm -f "$EAC_PIDFILE"
+    echo "EAC socket adapter stopped."
+}
+case "${1:-}" in
+    start) start_service ;;
+    stop) stop_service ;;
+    restart) stop_service && start_service ;;
+    status)
+        if is_running; then echo "EAC socket adapter is running (pid $(cat "$EAC_PIDFILE"))."; exit 0; fi
+        echo "EAC socket adapter is stopped."
+        exit 3 ;;
+    *) echo "Usage: $0 {start|stop|restart|status}" >&2; exit 2 ;;
+esac

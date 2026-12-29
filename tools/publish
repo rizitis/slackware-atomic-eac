@@ -1,0 +1,282 @@
+#!/bin/bash
+#
+# tools/publish (./atomic publish): put an update image (made with ./atomic build,
+# update) on a web server, signed, for atomic-pull on the clients; or,
+# with --disk, a whole disk image (atomic-build, full build), for
+# atomic-netinstall.
+#
+#   tools/publish DEST          (./atomic publish asks for DEST)
+#   tools/publish --disk DEST   (./atomic publish, "a whole disk image")
+#
+#   DEST   rsync destination: a directory the web server serves, e.g.
+#          server:/var/www/updates/slackware-eac-x86_64/
+#          Its last part is the name: atomic-pull and atomic-netinstall
+#          take the image only if their URL ends with the same name.
+#          With --disk the name must end in -disk, without it must not
+#          (so a disk image is never offered as an update, or the other
+#          way round).
+#
+# Writes update.map, update.data.zst, update.sum and update.sum.minisig2
+# there, and for ImmutableSlack update images a delta in delta/ (below). update.map is the block map of the image: the ranges that hold
+# data (for ext4 the used blocks; in a disk image also the other
+# partitions and the GPT, whole). update.data.zst is the data of those
+# ranges, one after the other, compressed; the rest of the image is not
+# sent, and the clients do not write it. update.sum holds the sum of that
+# data (first line; sha256 for i686 images, else sha512), the image size
+# (size=) and the sha512 of update.map (map=). It is signed with minisign;
+# the trusted comment holds the name and the image's build time, so a
+# client takes only a newer build of the image it asked for. The secret key is UPDATE_SECKEY from
+# slackware-atomic.conf (default: minisign's own, ~/.minisign/minisign2.key).
+# With UPDATE_PUBKEY set there, the signature is checked with it before
+# the upload (the images carry that key).
+#
+# Delta (ImmutableSlack update images): DEST/delta/OLD-to-NEW/ holds
+# recipe.zst and data.zst, made by tools/delta-make from the image the
+# server had (OLD, its build from DEST's update.sum.minisig2) to this one
+# (NEW; both as UTC date-time of the build). update.sum then has a line
+# "delta=OLDBUILD NEWBUILD SHA512-OF-RECIPE SHA512-OF-DATA", so the delta
+# is signed too. A client that runs OLD takes the delta; every other one
+# the whole update, as before. Only one delta is kept on the server. The
+# OLD image is found in published/NAME/ (a hard link that publish makes
+# of every image it publishes, so a build folder can go) or in the build
+# folders; if it is not there, only the whole update is published.
+#
+# Runs as a normal user; it needs rsync over ssh to DEST.
+
+set -euo pipefail
+
+REPO="$(cd "$(dirname "$0")/.." && pwd)"
+CONF="$REPO/slackware-atomic.conf"
+# dumpe2fs and partx, for the block map, are often in /sbin
+PATH=$PATH:/sbin:/usr/sbin
+. "$REPO/ImmutableSlack/files/atomic-map.sh"
+
+die() { echo "atomic publish: $*" >&2; exit 1; }
+
+# A value from slackware-atomic.conf, empty if it is not set there.
+conf_value() {
+    [ -f "$CONF" ] || return 0
+    ( . "$CONF" > /dev/null 2>&1; eval "printf '%s' \"\${$1:-}\"" ) || true
+}
+
+KIND=update
+if [ "${1:-}" = --disk ]; then
+    KIND=disk
+    shift
+fi
+[ $# -eq 1 ] || die "usage: $0 [--disk] DEST   (e.g. server:/var/www/updates/slackware-eac-x86_64/)"
+DEST="${1%/}/"
+NAME=$(basename "$DEST")
+case "$NAME" in
+    ""|*[!A-Za-z0-9._-]*) die "the last part of DEST must be a name of letters, digits, . _ -" ;;
+esac
+case "$KIND:$NAME" in
+    disk:*-disk|update:*) ;;
+    disk:*) die "with --disk the name must end in -disk (e.g. immutableslack-desktop-x86_64-disk)" ;;
+esac
+case "$KIND:$NAME" in
+    update:*-disk) die "a name that ends in -disk is for --disk images" ;;
+esac
+for t in minisign zstd rsync dumpe2fs e2fsck partx blkid python3; do
+    command -v $t > /dev/null || die "$t not found"
+done
+SECKEY=$(conf_value UPDATE_SECKEY)
+PUBKEY=$(conf_value UPDATE_PUBKEY)
+SECKEY_ARGS=()
+if [ -n "$SECKEY" ]; then
+    [ -f "$SECKEY" ] || die "UPDATE_SECKEY file not found: $SECKEY"
+    SECKEY_ARGS=(-s "$SECKEY")
+fi
+# UPDATE_PUBKEY: a file, or the key itself
+PUBKEY_ARGS=()
+if [ -f "$PUBKEY" ]; then
+    PUBKEY_ARGS=(-p "$PUBKEY")
+elif [ -n "$PUBKEY" ]; then
+    # a key is base64, so it may hold "/" too; it never starts with one
+    [[ "$PUBKEY" =~ ^[A-Za-z0-9+][A-Za-z0-9+/]{39,}={0,2}$ ]] ||
+        die "UPDATE_PUBKEY is neither a file nor a minisign public key: $PUBKEY"
+    PUBKEY_ARGS=(-P "$PUBKEY")
+fi
+
+# The images atomic-build makes (x86_64 and i686): update images, or
+# with --disk the whole disk images of a full build.
+. "$REPO/tools/images.sh"
+if [ "$KIND" = disk ]; then
+    mapfile -t IMGS < <(ai_find ImmutableSlack/output_immutableslack/_.disk.full ImmutableSlack/output_i686/_.disk.full)
+else
+    mapfile -t IMGS < <(ai_find ImmutableSlack/output_update/_.disk.image ImmutableSlack/output_update_i686/_.disk.image)
+fi
+case ${#IMGS[@]} in
+    0) [ "$KIND" = disk ] && die "no disk image found. Make one first: ./atomic build, then 'full build'"
+       die "no update image found. Make one first: ./atomic build, then 'update image'" ;;
+    *)
+        IMG=$(ai_pick "$KIND images" "${IMGS[@]}") || die "no answer, nothing done"
+        ;;
+esac
+[ -r "$IMG" ] || die "$IMG is not readable (made as root? chown it to your user)"
+# The EAC images have their own name on the server, and no other image has it:
+case "$IMG:$NAME" in
+    */*-eac/*:slackware-eac-*) ;;
+    */*-eac/*) die "an EAC image needs a name that starts with slackware-eac- (e.g. slackware-eac-x86_64)" ;;
+    *:slackware-eac-*) die "the name $NAME is for EAC images only, ${IMG#$REPO/} is not one" ;;
+esac
+if [ "$KIND" = disk ]; then
+    # The build time is next to the root image of the same build, in the
+    # same directory; the disk image is made after it.
+    ROOT_IMG="$(dirname "$IMG")/_.disk.image"
+    BUILD_FILE="$ROOT_IMG.build"
+    [ -f "$BUILD_FILE" ] || die "$BUILD_FILE not found (an image too old for slack-atomic update: build it again)"
+    [ ! "$ROOT_IMG" -nt "$IMG" ] || die "$ROOT_IMG is newer than $IMG: not the same build"
+    # The builder's sum of the whole disk image, always sha512 (computed
+    # on the build host): checked below, as for update images.
+    BUILT_SUM_FILE="$IMG.sha512"
+    [ -f "$BUILT_SUM_FILE" ] || die "$BUILT_SUM_FILE not found (disk image made before v8.0? build it again)"
+    [ ! "$IMG" -nt "$BUILT_SUM_FILE" ] || die "$BUILT_SUM_FILE is older than the image"
+else
+    ROOT_IMG="$IMG"
+    # The builder's sum of the whole image: checked below, so what is
+    # published is what was built (not changed since, e.g. by a mount).
+    if [ -f "$IMG.sha256" ]; then BUILT_SUM_FILE="$IMG.sha256"; else BUILT_SUM_FILE="$IMG.sha512"; fi
+    [ -f "$BUILT_SUM_FILE" ] || die "$BUILT_SUM_FILE not found"
+    [ ! "$IMG" -nt "$BUILT_SUM_FILE" ] || die "$BUILT_SUM_FILE is older than the image"
+    BUILD_FILE="$IMG.build"
+    [ -f "$BUILD_FILE" ] || die "$BUILD_FILE not found (an image too old for slack-atomic update: build it again)"
+    [ ! "$IMG" -nt "$BUILD_FILE" ] || die "$BUILD_FILE is older than the image"
+fi
+# i686 images have a .sha256 next to the root image (sha512 is slow on a
+# 32-bit CPU, and the target reads the written ranges back with it).
+if [ -f "$ROOT_IMG.sha256" ]; then
+    SUMPROG=sha256sum
+else
+    SUMPROG=sha512sum
+fi
+BUILD=$(cat "$BUILD_FILE")
+IMG_BYTES=$(stat -c %s "$IMG")
+case "$BUILD" in
+    ""|*[!0-9]*) die "$IMG.build does not hold a number" ;;
+esac
+
+echo
+echo "=================================================================="
+echo " Image:  ${IMG#$REPO/}"
+if [ "$KIND" = disk ]; then
+    echo " Built:  $(date -d @"$BUILD" '+%F %T')   Check: ${SUMPROG%sum}   Whole disk image"
+else
+    echo " Built:  $(date -d @"$BUILD" '+%F %T')   Check: ${SUMPROG%sum}"
+fi
+echo " Name:   $NAME"
+echo " To:     $DEST"
+if [ "$KIND" = disk ]; then
+    echo " Install with: slack-atomic install, \"a disk image from a server\": http://<server>/<path to>/$NAME/"
+else
+    echo " Clients take it with: slack-atomic update http://<server>/<path to>/$NAME/"
+fi
+echo "=================================================================="
+printf "Publish it? [yes/no]: "
+read -r ans || ans=no
+[ "$ans" = yes ] || die "nothing done"
+
+WORK=$(mktemp -d /tmp/atomic-publish-update.XXXXXX)
+trap 'rm -rf "$WORK"' EXIT
+
+echo "Checking the image against the builder's sum (${BUILT_SUM_FILE#$REPO/})..."
+[ "$(${BUILT_SUM_FILE##*.}sum < "$IMG" | cut -d ' ' -f 1)" = "$(cut -d ' ' -f 1 "$BUILT_SUM_FILE")" ] ||
+    die "$IMG is not what the builder made (its sum differs from $BUILT_SUM_FILE): build it again. Nothing uploaded"
+echo "Checking the filesystems (e2fsck -fn, changes nothing)..."
+am_fsck "$IMG" || die "the filesystem check of $IMG failed. Nothing uploaded"
+echo "Making the block map..."
+am_make "$IMG" > "$WORK/update.map" || die "cannot make the block map of $IMG"
+am_check "$WORK/update.map" "$IMG_BYTES" || die "the block map of $IMG is not good"
+echo "Checking that the image has nothing but zeros outside the map..."
+am_zero_outside "$IMG" "$WORK/update.map" ||
+    die "$IMG has data outside the block map: the map would leave it out. Nothing uploaded"
+echo "Data: $(( $(am_bytes "$WORK/update.map") / 1024 / 1024 )) MB of the image's $((IMG_BYTES / 1024 / 1024)) MB, $(wc -l < "$WORK/update.map") ranges"
+echo "Compressing the data (zstd)..."
+am_read "$IMG" "$WORK/update.map" | zstd -q -T0 -10 -o "$WORK/update.data.zst"
+# The sum from the compressed file, so it is the sum of what is sent:
+echo "Computing the ${SUMPROG%sum} sum of the data..."
+SUM=$(zstd -q -dc "$WORK/update.data.zst" | "$SUMPROG" | cut -d ' ' -f 1)
+case ${#SUM} in
+    64|128) ;;
+    *) die "could not compute the sum of the data" ;;
+esac
+MAP_SUM=$(sha512sum < "$WORK/update.map" | cut -d ' ' -f 1)
+
+# The delta from the build the server has now (ImmutableSlack images
+# only).
+DELTA_LINE=
+mkdir "$WORK/delta"
+utc() { date -u -d @"$1" '+%Y%m%d-%H%M%S'; }
+if [ "$KIND" = update ] && [ "${IMG#"$REPO"/ImmutableSlack/}" != "$IMG" ]; then
+    OLD_BUILD=
+    if rsync -q "${DEST}update.sum.minisig2" "$WORK/old.minisig2" 2> /dev/null; then
+        OLD_BUILD=$(sed -n "s/^trusted comment: atomic name=$NAME build=\([0-9][0-9]*\)\$/\1/p" "$WORK/old.minisig2")
+    fi
+    BASE=
+    if [ -z "$OLD_BUILD" ]; then
+        echo "No update on the server yet: no delta, only the whole update."
+    elif [ "$OLD_BUILD" -ge "$BUILD" ]; then
+        echo "The server has the same or a newer build: no delta."
+    else
+        for f in "$REPO/published/$NAME/image" "${IMGS[@]}"; do
+            [ -f "$f" ] && [ -f "$f.build" ] || continue
+            [ "$(cat "$f.build")" = "$OLD_BUILD" ] || continue
+            [ "$(stat -c %s "$f")" = "$IMG_BYTES" ] || continue
+            BASE=$f
+            break
+        done
+        [ -n "$BASE" ] ||
+            echo "The image the server has (built $(date -d @"$OLD_BUILD" '+%F %T')) is not here any more: no delta, only the whole update."
+    fi
+    if [ -n "$BASE" ]; then
+        DELTA_DIR="$(utc "$OLD_BUILD")-to-$(utc "$BUILD")"
+        echo "Making the delta from the server's build ($(date -d @"$OLD_BUILD" '+%F %T'), ${BASE#$REPO/})..."
+        am_make "$BASE" > "$WORK/base.map" || die "cannot make the block map of $BASE"
+        python3 "$REPO/tools/delta-make" "$BASE" "$WORK/base.map" "$IMG" "$WORK/update.map" "$WORK/delta/$DELTA_DIR" ||
+            die "making the delta failed. Nothing uploaded"
+        R_SUM=$(sha512sum < "$WORK/delta/$DELTA_DIR/recipe.zst" | cut -d ' ' -f 1)
+        D_SUM=$(sha512sum < "$WORK/delta/$DELTA_DIR/data.zst" | cut -d ' ' -f 1)
+        DELTA_LINE="delta=$OLD_BUILD $BUILD $R_SUM $D_SUM"
+    fi
+fi
+
+printf '%s\nsize=%s\nmap=%s\n' "$SUM" "$IMG_BYTES" "$MAP_SUM" > "$WORK/update.sum"
+[ -z "$DELTA_LINE" ] || echo "$DELTA_LINE" >> "$WORK/update.sum"
+echo "Signing update.sum..."
+minisign -S "${SECKEY_ARGS[@]}" -m "$WORK/update.sum" -x "$WORK/update.sum.minisig2" \
+    -t "atomic name=$NAME build=$BUILD"
+if [ -n "$PUBKEY" ]; then
+    minisign -V -q "${PUBKEY_ARGS[@]}" -m "$WORK/update.sum" -x "$WORK/update.sum.minisig2" ||
+        die "the signature does not verify with UPDATE_PUBKEY ($PUBKEY): the images carry that key, clients would refuse it. Nothing uploaded"
+fi
+
+# The data and the map first, then the sum and its signature: a client
+# that reads while this runs gets an old sum with new data or map, or the
+# other way round, and refuses it (the map or the sum does not match).
+echo "Uploading to $DEST ..."
+rsync -v --progress --chmod=D755,F644 "$WORK/update.data.zst" "$WORK/update.map" "$DEST"
+# delta/ gets only the new delta (or nothing): an old one is removed.
+if [ "$KIND" = update ]; then
+    rsync -r -v --delete --chmod=D755,F644 "$WORK/delta/" "${DEST}delta/"
+fi
+rsync -v --chmod=D755,F644 "$WORK/update.sum" "$WORK/update.sum.minisig2" "$DEST"
+# The whole image of the older format is not used any more: remove only
+# that file, nothing else in DEST.
+rsync -r --delete --include=update.img.zst --exclude='*' "$WORK/" "$DEST"
+# Keep what was published, as the base of the next delta (a hard link:
+# no extra space while the build folder is there).
+if [ "$KIND" = update ] && [ "${IMG#"$REPO"/ImmutableSlack/}" != "$IMG" ]; then
+    mkdir -p "$REPO/published/$NAME"
+    rm -f "$REPO/published/$NAME/image" "$REPO/published/$NAME/image.build"
+    if ln "$IMG" "$REPO/published/$NAME/image" 2> /dev/null; then
+        cp "$BUILD_FILE" "$REPO/published/$NAME/image.build"
+    else
+        echo "NOTE: cannot link $IMG into published/$NAME/; the next delta needs this build folder."
+    fi
+fi
+echo
+if [ -n "$DELTA_LINE" ]; then
+    echo "Published: $NAME, built $(date -d @"$BUILD" '+%F %T'), with a delta from the build of $(date -d @"$OLD_BUILD" '+%F %T') (delta/$DELTA_DIR/)."
+else
+    echo "Published: $NAME, built $(date -d @"$BUILD" '+%F %T'), no delta."
+fi

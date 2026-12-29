@@ -1,0 +1,243 @@
+#!/bin/bash
+#
+# slack-atomic: the tool on an ImmutableSlack or NanoSlack system. It
+# asks what to do; the word can also be given at once:
+#
+#   slack-atomic            asks
+#   slack-atomic status     running slot, default slot, a slot being
+#                           tried, this build, a newer update on the
+#                           server (if URL= is set in /etc/atomic-pull.conf)
+#   slack-atomic update [URL]   get a newer update from the server and
+#                           write it to the other slot (asks first). Run
+#                           without a terminal (cron) it only works with
+#                           MODE=auto in /etc/atomic-pull.conf, no questions.
+#   slack-atomic rollback   change which slot boots by default
+#   slack-atomic install    install on another disk: this system, a
+#                           NanoSlack running from RAM, or a disk image
+#                           from a server
+#   slack-atomic etc        your /etc and /opt changes against the image
+#                           (ImmutableSlack)
+#   slack-atomic savecfg [status]   keep the /etc changes across reboots
+#                           (NanoSlack)
+#
+# Each one asks what it needs. The work is done by the scripts in
+# /usr/libexec/slackware-atomic/, which are not meant to be run by hand,
+# and by atomic-update.
+
+set -euo pipefail
+PATH=/usr/sbin:/sbin:/usr/bin:/bin
+L=/usr/libexec/slackware-atomic
+. /usr/share/slackware-atomic/atomic-disk.sh
+
+die() { echo "slack-atomic: $*" >&2; exit 1; }
+
+[ "$(id -u)" = 0 ] || die "must be run as root"
+
+# ask "question" "choice 1" "choice 2" ...: prints the number chosen
+ask() {
+    local q=$1 i=1 n ans
+    shift
+    n=$#
+    echo >&2
+    echo "$q" >&2
+    for c in "$@"; do
+        echo "  $i) $c" >&2
+        i=$((i + 1))
+    done
+    while :; do
+        printf "Choice [1-%d]: " "$n" >&2
+        read -r ans || die "no answer, nothing done"
+        case "$ans" in
+            ''|*[!0-9]*) ;;
+            *) [ "$ans" -ge 1 ] && [ "$ans" -le "$n" ] && { echo "$ans"; return; } ;;
+        esac
+    done
+}
+
+# askline "question" [default]: a line of text; empty gives the default
+askline() {
+    local ans
+    while :; do
+        if [ -n "${2:-}" ]; then printf "%s [%s]: " "$1" "$2" >&2; else printf "%s: " "$1" >&2; fi
+        read -r ans || die "no answer, nothing done"
+        [ -n "$ans" ] || ans=${2:-}
+        [ -n "$ans" ] && { echo "$ans"; return; }
+    done
+}
+
+# free_disk DEV: NanoSlack mounts the NANO_CFG it finds on /nano/cfg,
+# also one on the disk to install on. Only that one is unmounted, after
+# asking; anything else mounted is left, and the install refuses it.
+free_disk() {
+    local m
+    m=$(lsblk -nlo MOUNTPOINT "$1" | sed '/^$/d')
+    [ "$m" = /nano/cfg ] || return 0
+    echo "NANO_CFG of $1 is mounted on /nano/cfg (saved NanoSlack configuration)." >&2
+    case $(ask "Unmount it? (slack-atomic savecfg cannot write there after this)" "no" "yes") in
+        2) umount /nano/cfg || die "cannot unmount /nano/cfg" ;;
+        *) die "nothing done" ;;
+    esac
+}
+
+# pick_image: the server folder of a disk image. Booted from the network,
+# the kernel line has root=live:BASE/nanoslack/squashfs.img: the disk
+# images under BASE/updates/ are offered. Otherwise,
+# or for another one, the URL is asked. What is picked is checked by
+# atomic-netinstall (signature and name) as always.
+pick_image() {
+    local root base n names=() shown=()
+    root=$(sed -n 's/.*root=live:\(https\{0,1\}:\/\/[^ ]*\/\)[^/ ]*\/squashfs\.img.*/\1/p' /proc/cmdline)
+    if [ -n "$root" ]; then
+        base=${root}updates/
+        echo "Looking for disk images on $base ..." >&2
+        for n in immutableslack-desktop-x86_64-disk immutableslack-minimal-x86_64-disk \
+                 immutableslack-desktop-i686-disk immutableslack-minimal-i686-disk \
+                 nanoslack-x86_64-disk nanoslack-i686-disk slackware-eac-x86_64-disk; do
+            if curl -fsI --connect-timeout 5 -o /dev/null "$base$n/update.sum"; then
+                names+=("$base$n/")
+                shown+=("$n")
+            fi
+        done
+    fi
+    if [ ${#names[@]} -gt 0 ]; then
+        n=$(ask "Install which disk image?" "${shown[@]}" "another URL")
+        if [ "$n" -le ${#names[@]} ]; then
+            echo "${names[$((n - 1))]}"
+            return
+        fi
+    fi
+    askline "Server directory of the disk image (e.g. http://server/updates/slackware-eac-x86_64-disk/)"
+}
+
+# pick_disk: a whole disk to install on, from a list (not the disk this
+# system runs from); prints /dev/NAME
+pick_disk() {
+    local run d names=() shown=() n
+    run=$(ad_disk 2> /dev/null || true)
+    for d in $(lsblk -dnro NAME,TYPE | awk '$2 == "disk" { print $1 }'); do
+        [ "$d" = "$run" ] && continue
+        case "$d" in zram*) continue ;; esac   # swap in RAM, also a "disk"
+        names+=("/dev/$d")
+        shown+=("/dev/$d  $(lsblk -dno SIZE,TRAN,MODEL "/dev/$d" | sed 's/  */ /g')")
+    done
+    [ ${#names[@]} -gt 0 ] || die "no other disk found"
+    n=$(ask "Install on which disk? EVERYTHING on it is lost." "${shown[@]}")
+    echo "${names[$((n - 1))]}"
+}
+
+in_ram() { mountpoint -q /run/rootfsbase; }
+is_nano() { [ -x $L/savecfg ]; }
+
+WHAT=${1:-}
+[ $# -gt 0 ] && shift
+if [ -z "$WHAT" ]; then
+    WORDS=(status update rollback install)
+    SHOWN=("status    which slot runs, which is the default, this build"
+           "update    get a newer update from the server"
+           "rollback  change which slot boots by default"
+           "install   install on another disk")
+    if [ -x $L/atomic-etc ]; then
+        WORDS+=(etc); SHOWN+=("etc       your /etc and /opt changes against the image")
+    fi
+    if is_nano; then
+        WORDS+=(savecfg); SHOWN+=("savecfg   keep the /etc changes across reboots")
+    fi
+    n=$(ask "What to do?" "${SHOWN[@]}")
+    WHAT=${WORDS[$((n - 1))]}
+fi
+
+case "$WHAT" in
+status)
+    if ad_slot > /dev/null 2>&1; then
+        $L/slot-rollback status
+    else
+        echo "Running from RAM (no slots)."
+    fi
+    b=$(cat /usr/share/slackware-atomic/build 2> /dev/null || true)
+    [ -n "$b" ] && echo "This build: $(date -d @"$b" '+%F %T')"
+    URL=$(sed -n 's/^URL=//p' /etc/atomic-pull.conf 2> /dev/null || true)
+    if [ -n "$URL" ] && ad_slot > /dev/null 2>&1; then
+        echo "Server: $URL"
+        timeout 30 $L/atomic-pull --check || true
+    fi
+    ;;
+
+update)
+    if [ -t 0 ]; then
+        # No URL= in the configuration and none given: ask for it.
+        if [ $# -eq 0 ] && [ -z "$(sed -n 's/^[[:space:]]*URL=//p' /etc/atomic-pull.conf 2> /dev/null | tail -n 1 | tr -d "\"'")" ]; then
+            set -- "$(askline "Server directory of the update (e.g. http://server/updates/slackware-eac-x86_64/)")"
+            [ -n "$1" ] || die "no answer, nothing done"
+        fi
+        exec $L/atomic-pull "$@"
+    else
+        exec $L/atomic-pull --auto
+    fi
+    ;;
+
+rollback)
+    $L/slot-rollback status
+    case $(ask "Make the other slot the default?" "no" "yes") in
+        2) exec $L/slot-rollback ;;
+        *) echo "Nothing changed." ;;
+    esac
+    ;;
+
+install)
+    if in_ram; then
+        case $(ask "Install what?" "this NanoSlack (running from RAM)" "a disk image from a server") in
+            1) FROM=nano ;;
+            2) FROM=net ;;
+        esac
+    elif [ -x $L/atomic-install ]; then
+        case $(ask "Install what?" "this system (copy of the running slot)" "a disk image from a server") in
+            1) FROM=self ;;
+            2) FROM=net ;;
+        esac
+    else
+        FROM=net
+    fi
+    case "$FROM" in
+    nano)
+        DEV=$(pick_disk)
+        free_disk "$DEV"
+        ARGS=()
+        case $(ask "Also copy the running configuration (as savecfg, host keys included)?" "no" "yes") in
+            2) ARGS+=(--with-cfg) ;;
+        esac
+        exec $L/nano-install "${ARGS[@]}" "$DEV"
+        ;;
+    self)
+        DEV=$(pick_disk)
+        free_disk "$DEV"
+        ARGS=()
+        cur=$(( $(blockdev --getsize64 "$(findmnt -n -o SOURCE /)") / 1024 / 1024 ))
+        s=$(askline "Size of each slot, MB or with G (updates must be built for it)" "${cur}M")
+        [ "$s" = "${cur}M" ] || ARGS+=(--slot-size "$s")
+        p=$(askline "Size of /persist, MB or with G, or rest" "rest")
+        [ "$p" = rest ] || ARGS+=(--persist-size "$p")
+        exec $L/atomic-install "${ARGS[@]}" "$DEV"
+        ;;
+    net)
+        URL=$(pick_image)
+        DEV=$(pick_disk)
+        free_disk "$DEV"
+        exec $L/atomic-netinstall "$URL" "$DEV"
+        ;;
+    esac
+    ;;
+
+etc)
+    [ -x $L/atomic-etc ] || die "etc is for ImmutableSlack (NanoSlack keeps /etc in RAM: slack-atomic savecfg status)"
+    exec $L/atomic-etc
+    ;;
+
+savecfg)
+    is_nano || die "savecfg is for NanoSlack"
+    exec $L/savecfg "$@"
+    ;;
+
+*)
+    die "unknown: '$WHAT' (status, update, rollback, install, etc, savecfg)"
+    ;;
+esac

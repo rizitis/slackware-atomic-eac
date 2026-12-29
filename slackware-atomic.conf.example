@@ -1,0 +1,91 @@
+# slackware-atomic.conf: your own settings, read by ./atomic and
+# ImmutableSlack/immutableslack.sh.
+#
+# Do this once, at the top of the repository:
+#   cp slackware-atomic.conf.example slackware-atomic.conf
+# then edit slackware-atomic.conf. It is not in git (.gitignore).
+#
+# A value given on the command line wins over this file, for example:
+#   sudo ROOT_PASS=test ./immutableslack.sh
+#
+# Only the settings below are read from this file. The other settings
+# (PROFILE, sizes, ...) are given by ./atomic build; see README.md.
+
+# Required: your Slackware64 tree, the directory with PACKAGES.TXT.
+LOCAL_REPO="/path/to/slackware64"
+
+# Optional, read by ./atomic build only: the slackware directory of an i686
+# tree (the one with PACKAGES.TXT). When it is set, ./atomic build asks
+# x86_64 or i686. Extra packages for i686 go to <tool>/custom_i686/.
+#LOCAL_REPO_I686="/path/to/slackware"
+
+# Optional, read by ./atomic build only: the slot size, in MB, of each
+# profile. A full build and the update images of the same profile get
+# the same size, because atomic-update only takes an image of the size of
+# the slot. Set it before the full build of the disk you install, and do
+# not change it after: the slots of an installed disk cannot grow. For a
+# disk installed with another slot size (slack-atomic install, "this
+# system"), set the same size here.
+# Not set: the builder's default (30720 for desktop and eac, 2560 for
+# minimal). The _I686 names are for i686 builds.
+# For the eac profile on a 128 GB USB stick: SLOT_MB_DESKTOP="12288"
+# (12 GB for each of the two slots; the rest is /persist, for the game).
+# (./atomic build stops if it finds the old names UPDATE_SLOT_MB or
+# UPDATE_SLOT_MB_I686.)
+#SLOT_MB_DESKTOP="51200"
+#SLOT_MB_MINIMAL="8192"
+#SLOT_MB_DESKTOP_I686=""
+#SLOT_MB_MINIMAL_I686="8192"
+
+# Full builds of the eac profile only: size of slot B, in MB, if it should
+# be smaller than slot A. It leaves more room for /persist, but a disk
+# with a small slot B cannot get updates: it can only be written again.
+#EAC_SLOT_B_MB="64"
+
+# Root password in the images. There is no default: set ROOT_PASS, or
+# ROOT_AUTHORIZED_KEYS below, or both (with a key only, root has no
+# password and logs in with the key). The eac image needs root for
+# eac-setup (su - in its terminal), so set ROOT_PASS for it.
+# The password ends up hashed in /etc/shadow of the image: do not use a
+# password of yours from elsewhere, and do not give the image to others
+# with your own password in it.
+#ROOT_PASS="change-me"
+
+# "yes": root may log in over SSH with the password (for tests only).
+# The image runs sshd: with "yes", anyone on the same network who knows
+# the password can log in as root while the stick runs.
+#SSH_ROOT_PASSWORD="no"
+
+# A public key file copied to /root/.ssh/authorized_keys in the images.
+#ROOT_AUTHORIZED_KEYS="/path/to/id_ed25519.pub"
+
+# slack-atomic update: a system takes an update from a web server only if it is
+# signed with minisign. UPDATE_PUBKEY goes into the images, as a file
+# path or as the key itself (the second line of the .pub file); without
+# it no update is taken from a server. ./atomic publish signs with
+# UPDATE_SECKEY (default: minisign's own, ~/.minisign/minisign2.key).
+#UPDATE_PUBKEY="/path/to/minisign2.pub"
+#UPDATE_PUBKEY="RW...the key itself..."
+#UPDATE_SECKEY="/path/to/minisign2.key"
+
+# Firmware taken from the tree's kernel-firmware package (2 GB, so only
+# these parts) into the ImmutableSlack minimal image. Names are directories or files under /lib/firmware. The desktop
+# profile has all of kernel-firmware and does not use this.
+# Not set, the images get:
+#   rtl_nic    Realtek ethernet               0.2 MB
+#   bnx2       Broadcom NetXtreme II ethernet 0.2 MB
+#   tigon      Broadcom Tigon3 ethernet       <0.1 MB
+#   amd-ucode  AMD CPU microcode              0.3 MB
+# To add more, set the whole list, e.g. for Intel wifi (about 320 MB, all
+# versions):
+#FIRMWARE="rtl_nic bnx2 tigon amd-ucode intel/iwlwifi"
+# Other wifi, size in kernel-firmware 20261218: brcm 12 MB, ath10k 23 MB,
+# rtw89 43 MB, mediatek 73 MB, ath11k 74 MB. Empty: no firmware.
+# To see what a card needs, on that machine: dmesg | grep -i firmware
+
+# desktop and eac profiles: the desktop user and its password. USER_PASS
+# has no default and is needed for both. The eac image logs this user in
+# without asking; the password is for the console login (Ctrl-Alt-F6)
+# and for anything that asks for it.
+#DEFAULT_USER="slackuser"
+#USER_PASS="change-me"

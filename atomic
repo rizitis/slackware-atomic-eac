@@ -1,0 +1,123 @@
+#!/bin/bash
+#
+# atomic: the developer's tool for slackware-atomic. It asks what to do;
+# the word can also be given at once:
+#
+#   ./atomic            asks
+#   ./atomic build      build an image (as root: su -c "./atomic build")
+#   ./atomic test       start a built image in QEMU
+#   ./atomic usb        write a built image to a USB disk (as root)
+#   ./atomic send       send an update image to a running system (ssh)
+#   ./atomic publish    put an update or a disk image on a server
+#
+# Each one asks what it needs. The work is done by the scripts in tools/,
+# which are not meant to be run by hand.
+
+set -euo pipefail
+
+REPO="$(cd "$(dirname "$0")" && pwd)"
+TOOLS="$REPO/tools"
+
+die() { echo "atomic: $*" >&2; exit 1; }
+
+# ask "question" "choice 1" "choice 2" ...: prints the number chosen
+ask() {
+    local q=$1 i=1 n ans
+    shift
+    n=$#
+    echo >&2
+    echo "$q" >&2
+    for c in "$@"; do
+        echo "  $i) $c" >&2
+        i=$((i + 1))
+    done
+    while :; do
+        printf "Choice [1-%d]: " "$n" >&2
+        read -r ans || die "no answer, nothing done"
+        case "$ans" in
+            ''|*[!0-9]*) ;;
+            *) [ "$ans" -ge 1 ] && [ "$ans" -le "$n" ] && { echo "$ans"; return; } ;;
+        esac
+    done
+}
+
+# askline "question": a line of text, not empty
+askline() {
+    local ans
+    while :; do
+        printf "%s " "$1" >&2
+        read -r ans || die "no answer, nothing done"
+        [ -n "$ans" ] && { echo "$ans"; return; }
+    done
+}
+
+WHAT=${1:-}
+[ $# -gt 0 ] && shift
+if [ -z "$WHAT" ]; then
+    case $(ask "What to do?" \
+        "build    build an image (as root)" \
+        "test     start a built image in QEMU" \
+        "usb      write a built image to a USB disk (as root)" \
+        "send     send an update image to a running system" \
+        "publish  put an update or a disk image on a server") in
+        1) WHAT=build ;;
+        2) WHAT=test ;;
+        3) WHAT=usb ;;
+        4) WHAT=send ;;
+        5) WHAT=publish ;;
+    esac
+fi
+
+case "$WHAT" in
+build)
+    exec "$TOOLS/build"
+    ;;
+
+usb)
+    exec "$TOOLS/write-usb" "$@"
+    ;;
+
+send)
+    TARGET=${1:-}
+    [ -n "$TARGET" ] || TARGET=$(askline "Send to (ssh destination, e.g. root@192.168.1.20, or vm for the QEMU VM):")
+    exec "$TOOLS/send" "$TARGET"
+    ;;
+
+test)
+    . "$TOOLS/images.sh"
+    mapfile -t IMGS < <(ai_find ImmutableSlack/output_immutableslack/_.disk.full ImmutableSlack/output_i686/_.disk.full)
+    [ ${#IMGS[@]} -gt 0 ] || die "no disk image found. Build one first: su -c \"./atomic build\" (full build)"
+    IMG=$(ai_pick "images" "${IMGS[@]}") || die "no answer, nothing done"
+    ARGS=("$IMG")
+    case "$IMG" in
+        *_i686/*) echo "i686 image: BIOS (no 32-bit UEFI firmware in QEMU here)" >&2 ;;
+        *) case $(ask "Firmware?" "UEFI (OVMF)" "BIOS (SeaBIOS)") in
+               1) ARGS+=(uefi) ;;
+               2) ARGS+=(bios) ;;
+           esac ;;
+    esac
+    case $(ask "What the VM writes:" "is lost when QEMU exits (the image stays as built)" "is kept in the image file") in
+        2) ARGS+=(keep) ;;
+    esac
+    exec "$TOOLS/qemu" "${ARGS[@]}"
+    ;;
+
+publish)
+    case $(ask "Publish what?" \
+        "an update image (for slack-atomic update)" \
+        "a whole disk image (for slack-atomic install)") in
+        1) KIND=update ;;
+        2) KIND=disk ;;
+    esac
+    if [ "$KIND" = disk ]; then
+        DEST=$(askline "Server directory (host:directory/NAME-disk/, e.g. server:/var/www/updates/slackware-eac-x86_64-disk/):")
+        exec "$TOOLS/publish" --disk "$DEST"
+    fi
+    DEST=$(askline "Server directory (host:directory/NAME/, e.g. server:/var/www/updates/slackware-eac-x86_64/):")
+    exec "$TOOLS/publish" "$DEST"
+    ;;
+
+*)
+    die "unknown: '$WHAT' (build, test, usb, send or publish)"
+    ;;
+esac

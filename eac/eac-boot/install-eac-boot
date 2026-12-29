@@ -1,0 +1,353 @@
+#!/bin/bash
+# install-eac-boot: put the files that fetch-cachyos-eac unpacked into place and
+# create a separate boot entry for them.
+#
+#   ./install-eac-boot --dry-run     show every step, change nothing (no root needed)
+#   ./install-eac-boot               do it (as root)
+#
+# What it changes:
+#   /lib/modules/<kernel>-cachyos-eac          the EAC kernel's modules (new folder)
+#   /var/lib/eac-slackware/                    initramfs built by dracut, and a note of what was installed
+#   <ESP>/EFI/cachyos-eac/                     signed boot manager, kernel, initramfs. They are written
+#                                              beside the ones in use and checked before they replace them.
+#   <ESP>/loader/                              one boot entry (and loader.conf if missing)
+#   one new firmware boot entry, NOT added to the boot order
+#   /usr/share/cachyos-eac/, /var/lib/sbctl/keys/custom/db/   the CA certificate
+# What it never touches: your boot loader, your own kernels, the boot order, Secure Boot keys.
+#
+# <ESP> is the EFI system partition: EAC_ESP if that is set, else the one used by
+# the last installation, else the first of /boot/efi, /efi and /boot that is one.
+#
+# Run it again after every new fetch-cachyos-eac; it replaces the previous EAC kernel.
+set -euo pipefail
+export LC_ALL=C PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+# Kernel options Easy Anti-Cheat checks for, as listed by CachyOS for its EAC kernel.
+EAC_REQ="lockdown=integrity lsm=landlock,lockdown,yama,integrity,bpf iommu.passthrough=0 intel_iommu=on module.sig_enforce=1 sysctl.kernel.kexec_load_disabled=1"
+ESP=${EAC_ESP:-}
+STATE=/var/lib/eac-slackware/state
+LABEL=${EAC_LABEL:-Slackware EAC}
+LOADER='\EFI\cachyos-eac\systemd-bootx64.efi'
+MIN_FREE_KB=400000
+
+here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+staging=${EAC_STAGING:-$here/staging}
+
+die()  { echo "Error: $*" >&2; exit 1; }
+say()  { echo; echo "==> $*"; }
+note() { echo "    $*"; }
+
+dry=0
+case "${1:-}" in
+    --dry-run) dry=1 ;;
+    "") ;;
+    *) echo "Usage: $0 [--dry-run]" >&2; exit 2 ;;
+esac
+run() {
+    echo "    + $*"
+    if [ "$dry" -eq 0 ]; then "$@"; fi
+}
+# Like run, for steps the Fortnite boot does not depend on: a failure is
+# reported and the installation goes on.
+try() {
+    echo "    + $*"
+    if [ "$dry" -eq 0 ] && ! "$@"; then
+        note "Warning: that step failed. The Fortnite boot does not depend on it, so the installation goes on."
+    fi
+}
+
+if [ "$dry" -eq 0 ] && [ "$(id -u)" -ne 0 ]; then
+    die "Run this as root, or with --dry-run to see what it would do."
+fi
+for tool in findmnt lsblk df modinfo depmod dracut efibootmgr openssl install cmp; do
+    command -v "$tool" >/dev/null || die "$tool is not installed."
+done
+
+# ---------------------------------------------------------------- what we have
+say "Checking the unpacked files"
+[ -f "$staging/EAC-STAGING-INFO" ] || die "$staging is not ready. Run ./fetch-cachyos-eac first."
+mapfile -t releases < <(find "$staging/usr/lib/modules" -mindepth 1 -maxdepth 1 -type d -printf '%f\n')
+[ "${#releases[@]}" -eq 1 ] || die "Expected one kernel in $staging, found: ${releases[*]:-none}"
+krel=${releases[0]}
+[[ "$krel" =~ ^[0-9][A-Za-z0-9._-]*-cachyos-eac$ ]] || die "Unexpected kernel name: $krel"
+moddir=$staging/usr/lib/modules/$krel
+vmlinuz=$moddir/vmlinuz
+sdboot=$staging/usr/lib/systemd/boot/efi/systemd-bootx64.efi.signed
+ca=$staging/usr/share/cachyos-eac/cachyos-eac-ca.crt
+ca_der=$staging/usr/share/cachyos-eac/cachyos-eac-ca.der
+ca_sbctl=$staging/var/lib/sbctl/keys/custom/db/cachyos-eac-ca.der
+nvidia_ko=$moddir/extramodules/nvidia.ko.zst
+for needed in "$vmlinuz" "$sdboot" "$ca" "$ca_der" "$ca_sbctl"; do
+    [ -f "$needed" ] || die "Missing: $needed"
+done
+note "Kernel: $krel"
+# rc.M runs DKMS at every boot. With headers in place it would build its own
+# module for this kernel, which is not signed by CachyOS.
+[ ! -e "$moddir/build/include" ] || die "$moddir contains kernel headers. DKMS would build unsigned modules for this kernel."
+
+nvidia_module=""
+# The driver's version is part of its library's name, whether it came from a
+# package or from NVIDIA's own installer.
+nvidia_installed=$(for lib in /usr/lib64/libnvidia-glcore.so.[0-9]*; do
+    if [ -e "$lib" ]; then echo "${lib##*.so.}"; fi
+done | sort -V | tail -1)
+if [ -f "$nvidia_ko" ]; then
+    [ -n "$nvidia_installed" ] || die "The downloaded files contain NVIDIA modules, but the NVIDIA driver is not installed."
+    nvidia_module=$(modinfo -F version "$nvidia_ko")
+    [ "$nvidia_module" = "$nvidia_installed" ] \
+        || die "The NVIDIA modules are built for $nvidia_module but the installed driver is $nvidia_installed. They must be identical."
+    note "NVIDIA: modules and the installed driver are both $nvidia_module"
+elif [ -n "$nvidia_installed" ]; then
+    die "The NVIDIA driver is installed, but the downloaded files contain no NVIDIA modules. Run ./fetch-cachyos-eac again without EAC_NVIDIA=no."
+else
+    # This path has not been run on real hardware yet.
+    note "NVIDIA: not used on this system, so no NVIDIA modules are installed"
+fi
+
+# Exactly one signature, and it has to come from CachyOS. A second signature
+# (for example from sbctl) makes Easy Anti-Cheat reject the file.
+check_signed() {
+    local signatures
+    sbverify --cert "$ca" "$1" >/dev/null 2>&1 || die "$1 is not signed by the CachyOS EAC CA."
+    signatures=$(sbverify --list "$1" 2>/dev/null | grep -c '^signature' || true)
+    [ "$signatures" -eq 1 ] || die "$1 carries $signatures signatures; it must carry exactly one."
+}
+if command -v sbverify >/dev/null; then
+    check_signed "$vmlinuz"
+    check_signed "$sdboot"
+    note "Kernel and boot manager: signed by the CachyOS EAC CA, one signature each"
+    have_sbverify=1
+elif [ "$dry" -eq 1 ]; then
+    note "sbverify is not installed (sbsigntools from SBo): the real run stops here until it is."
+    have_sbverify=0
+else
+    die "sbverify is not installed. Install sbsigntools from SBo first; the signatures must be checked."
+fi
+
+# ---------------------------------------------------------- where it will go
+say "Checking the EFI system partition"
+is_esp() {
+    [ "$(findmnt -no TARGET --target "$1" 2>/dev/null)" = "$1" ] \
+        && [ "$(findmnt -no FSTYPE --target "$1" 2>/dev/null)" = vfat ]
+}
+if [ -z "$ESP" ]; then
+    recorded=$(sed -n 's/^ESP=//p' "$STATE" 2>/dev/null || true)
+    for candidate in "$recorded" /boot/efi /efi /boot; do
+        if [ -n "$candidate" ] && is_esp "$candidate"; then ESP=$candidate; break; fi
+    done
+    [ -n "$ESP" ] || die "No EFI system partition is mounted at /boot/efi, /efi or /boot. Mount it, or name its mount point with EAC_ESP=/your/path."
+fi
+[ "$(findmnt -no TARGET --target "$ESP" 2>/dev/null)" = "$ESP" ] || die "$ESP is not a mount point."
+[ "$(findmnt -no FSTYPE "$ESP")" = vfat ] || die "$ESP is not a FAT file system."
+esp_dev=$(findmnt -no SOURCE "$ESP")
+disk=/dev/$(lsblk -no PKNAME "$esp_dev")
+part=$(cat "/sys/class/block/$(basename "$esp_dev")/partition")
+free_kb=$(df -Pk "$ESP" | awk 'NR == 2 { print $4 }')
+[ "$free_kb" -ge "$MIN_FREE_KB" ] || die "$ESP has only $((free_kb / 1024)) MB free; $((MIN_FREE_KB / 1024)) MB are needed."
+read_only=0
+if findmnt -no OPTIONS "$ESP" | tr ',' '\n' | grep -qx ro; then read_only=1; fi
+note "$ESP is $esp_dev (disk $disk, partition $part), $((free_kb / 1024)) MB free, mounted $([ $read_only -eq 1 ] && echo read-only || echo read-write)"
+if [ "$dry" -eq 1 ] && [ ! -r "$ESP" ]; then
+    note "This user cannot look inside $ESP; where a step depends on what is there, the run as root may differ."
+fi
+dest=$ESP/EFI/cachyos-eac
+
+# Firmware entries are told apart by the partition they name as well as by the
+# file: the same file name on another partition (a second installation, a disk
+# that was replaced) is a different entry. Only GPT partitions have such an ID.
+partuuid=$(lsblk -no PARTUUID "$esp_dev" 2>/dev/null | head -1 || true)
+[[ "$partuuid" =~ ^[0-9A-Fa-f]{8}-([0-9A-Fa-f]{4}-){3}[0-9A-Fa-f]{12}$ ]] || partuuid=""
+loader_entries() {      # numbers of all entries that start a file of the loader's name
+    { efibootmgr 2>/dev/null || true; } | { grep -i -F "$LOADER" || true; } \
+        | { if [ -n "${1:-}" ]; then grep -i -F "$1" || true; else cat; fi; } \
+        | sed -n 's/^Boot\([0-9A-Fa-f]\{4\}\).*/\1/p'
+}
+
+# ------------------------------------------------------- kernel command line
+# The options of the running system, without what the boot loader added and
+# without earlier EAC options, followed by the EAC options. Set EAC_CMDLINE_BASE
+# to use other options instead of the running system's.
+base=${EAC_CMDLINE_BASE:-}
+if [ -z "$base" ]; then
+    for opt in $(< /proc/cmdline); do
+        case "$opt" in BOOT_IMAGE=*|initrd=*) continue ;; esac
+        skip=0
+        for req in $EAC_REQ; do
+            if [ "${opt%%=*}" = "${req%%=*}" ]; then skip=1; fi
+        done
+        if [ "$skip" -eq 0 ]; then base+="$opt "; fi
+    done
+fi
+base=${base% }
+[[ " $base " == *" root="* ]] || die "No root= option found for the boot entry."
+options="$base $EAC_REQ"
+entry_text=$(printf 'title   Slackware (EAC, CachyOS kernel %s)\nlinux   /EFI/cachyos-eac/vmlinuz\ninitrd  /EFI/cachyos-eac/initrd\noptions %s\n' \
+             "${krel%-cachyos-eac}" "$options")
+say "The boot entry will be"
+printf '%s\n' "$entry_text" | sed 's/^/    /'
+
+# ------------------------------------------------------------------- install
+remounted=0
+pending_on_esp=0
+renaming=0
+pending=()
+cleanup() {
+    if [ "$renaming" -eq 1 ]; then
+        echo "Warning: stopped while the new boot files were taking the place of the old ones, so the" >&2
+        echo "Fortnite boot may hold a mixed set now. Run this script again to put it right. Your normal" >&2
+        echo "boot is not affected." >&2
+    fi
+    if [ "$pending_on_esp" -eq 1 ]; then
+        # Stopped before the new boot files took the place of the old ones.
+        rm -f -- "${pending[@]}" || echo "Warning: could not remove the unfinished copies in $dest." >&2
+    fi
+    if [ "$remounted" -eq 1 ]; then
+        mount -o remount,ro "$ESP" || echo "Warning: could not put $ESP back to read-only." >&2
+    fi
+}
+trap cleanup EXIT
+
+say "Installing the kernel modules"
+target=/lib/modules/$krel
+run rm -rf -- "$target.new"
+run cp -dR --preserve=mode,timestamps -- "$moddir" "$target.new"
+run chown -R root:root -- "$target.new"
+if [ -d "$target" ]; then
+    run rm -rf -- "$target.old"
+    run mv -- "$target" "$target.old"
+fi
+run mv -- "$target.new" "$target"
+run rm -rf -- "$target.old"
+run depmod "$krel"
+
+say "Building the initramfs with dracut"
+run install -d /var/lib/eac-slackware
+initramfs=/var/lib/eac-slackware/initramfs-$krel.img
+# --no-uefi: where dracut is set up to build unified kernel images (uefi="yes"
+# in its settings), it would write one here too. The boot entry needs a plain
+# initramfs; given a unified kernel image, the kernel stops with "unable to
+# mount root fs".
+run dracut --force --no-uefi --kver "$krel" "$initramfs"
+if [ "$dry" -eq 0 ] && [ "$(od -An -tx1 -N2 "$initramfs" | tr -d ' \n')" = 4d5a ]; then
+    die "dracut wrote an EFI program (a unified kernel image) to $initramfs, not an initramfs. Nothing was copied to $ESP."
+fi
+
+say "Copying the boot files to $dest"
+if [ "$read_only" -eq 1 ]; then
+    run mount -o remount,rw "$ESP"
+    if [ "$dry" -eq 0 ]; then remounted=1; fi
+fi
+run install -d "$dest" "$ESP/loader/entries"
+# The new files are first written beside the ones in use, under other names,
+# and checked there. Only when all four are complete and correct do they take
+# the place of the old ones. Until then a failure (a full partition, a write
+# error, an interruption) leaves the boot files in use whole, and they still
+# belong together. What remains is the instant of the four renames: if the
+# power fails right then, the set can be mixed, and running this script again
+# puts it right. eac-check tells whether the files belong together.
+entry=$ESP/loader/entries/slackware-eac.conf
+pending=("$dest/vmlinuz.new" "$dest/systemd-bootx64.efi.new" "$dest/initrd.new" "$entry.new")
+run rm -f -- "${pending[@]}"
+if [ "$dry" -eq 0 ]; then pending_on_esp=1; fi
+run install -m 0644 "$vmlinuz" "$dest/vmlinuz.new"
+run install -m 0644 "$sdboot" "$dest/systemd-bootx64.efi.new"
+run install -m 0644 "$initramfs" "$dest/initrd.new"
+echo "    + write $entry.new"
+if [ "$dry" -eq 0 ]; then
+    printf '%s\n' "$entry_text" > "$entry.new"
+    sync -f "$dest"
+    untouched="The boot files in use were not touched."
+    cmp -s "$vmlinuz" "$dest/vmlinuz.new" || die "The new kernel on $ESP differs from the downloaded one. $untouched"
+    cmp -s "$sdboot" "$dest/systemd-bootx64.efi.new" || die "The new boot manager on $ESP differs from the downloaded one. $untouched"
+    cmp -s "$initramfs" "$dest/initrd.new" || die "The new initramfs on $ESP differs from $initramfs. $untouched"
+    [ "$(cat "$entry.new")" = "$entry_text" ] || die "The new boot entry on $ESP was not written completely. $untouched"
+    check_signed "$dest/vmlinuz.new"
+    check_signed "$dest/systemd-bootx64.efi.new"
+    note "The new files on $ESP are complete, identical to their sources and signed by CachyOS"
+fi
+if [ "$dry" -eq 0 ]; then renaming=1; fi
+run mv -f -- "$dest/initrd.new" "$dest/initrd"
+run mv -f -- "$dest/vmlinuz.new" "$dest/vmlinuz"
+run mv -f -- "$dest/systemd-bootx64.efi.new" "$dest/systemd-bootx64.efi"
+run mv -f -- "$entry.new" "$entry"
+if [ "$dry" -eq 0 ]; then
+    renaming=0
+    pending_on_esp=0
+    sync -f "$dest"
+fi
+if [ ! -e "$ESP/loader/loader.conf" ]; then
+    echo "    + write $ESP/loader/loader.conf (default slackware-eac.conf, timeout 3)"
+    if [ "$dry" -eq 0 ]; then
+        printf 'default slackware-eac.conf\ntimeout 3\neditor no\n' > "$ESP/loader/loader.conf"
+    fi
+else
+    note "$ESP/loader/loader.conf exists and is left as it is"
+fi
+
+# Initramfs images of earlier EAC kernels
+for old in /var/lib/eac-slackware/initramfs-*-cachyos-eac.img; do
+    [ -e "$old" ] || continue
+    if [ "$old" != "$initramfs" ]; then try rm -f -- "$old"; fi
+done
+
+say "Firmware boot entry"
+existing=$(loader_entries "$partuuid" | head -1)
+if [ -n "$partuuid" ]; then
+    for other in $(loader_entries); do
+        if ! loader_entries "$partuuid" | grep -q -i -x "$other"; then
+            note "Boot$other starts a file of the same name on another partition. It is not used and left as it is."
+        fi
+    done
+fi
+if [ -n "$existing" ]; then
+    note "Boot$existing already points to the EAC boot manager on $esp_dev"
+else
+    # --create-only: the entry exists but is not put into the boot order, so your boot loader stays first.
+    run efibootmgr --quiet --create-only --disk "$disk" --part "$part" --label "$LABEL" --loader "$LOADER"
+fi
+
+say "Storing the certificate for the key enrolment and for eac-check"
+run install -D -m 0644 "$ca" /usr/share/cachyos-eac/cachyos-eac-ca.crt
+run install -D -m 0644 "$ca_der" /usr/share/cachyos-eac/cachyos-eac-ca.der
+run install -D -m 0644 "$ca_sbctl" /var/lib/sbctl/keys/custom/db/cachyos-eac-ca.der
+
+echo "    + write $STATE"
+if [ "$dry" -eq 0 ]; then
+    install -d /var/lib/eac-slackware
+    printf 'KERNEL_RELEASE=%s\nNVIDIA_VERSION=%s\nINSTALLED=%s\nESP=%s\nESP_PARTUUID=%s\n' \
+        "$krel" "$nvidia_module" "$(date +%Y-%m-%d)" "$ESP" "$partuuid" > "$STATE"
+fi
+
+older=$(find /lib/modules -mindepth 1 -maxdepth 1 -type d -name '*-cachyos-eac' ! -name "$krel" -printf '%p ' 2>/dev/null || true)
+if [ -n "$older" ] && [ "$dry" -eq 1 ]; then
+    # Nothing was installed, so these still belong to the EAC kernel in use.
+    say "Modules of other EAC kernels are on disk"
+    note "$older"
+    note "Leave them where they are: until the real installation has run, the Fortnite boot still"
+    note "uses the kernel that is installed now. Afterwards the installation says which are left over."
+elif [ -n "$older" ]; then
+    say "Modules of older EAC kernels are still on disk"
+    if [[ " $older" == *" /lib/modules/$(uname -r) "* ]]; then
+        note "/lib/modules/$(uname -r) belongs to the kernel that is running right now."
+        note "Keep it until you have restarted into the new kernel. After that it is no longer used."
+        note "Remove it after the restart, as root:"
+    else
+        note "They are no longer used. Remove them as root:"
+    fi
+    note "rm -rf $older"
+fi
+
+if [ "$dry" -eq 1 ]; then
+    say "Dry run finished. Nothing was changed."
+    if [ "$have_sbverify" -eq 0 ]; then note "Install sbsigntools from SBo before the real run."; fi
+else
+    number=$(loader_entries "$partuuid" | head -1)
+    say "Done"
+    order=$(efibootmgr | sed -n 's/^BootOrder: //p')
+    if [ -n "$number" ] && printf '%s\n' "$order" | tr ',' '\n' | grep -q -i -x "$number"; then
+        note "Firmware entry: Boot$number \"$LABEL\". It is in the boot order ($order); the first entry there still starts by default."
+    else
+        note "Firmware entry: ${number:+Boot}${number:-not found} \"$LABEL\". It is not in the boot order, so your normal boot loader still starts by default."
+    fi
+    note "Start it once, as root, with: $here/eac-entry reboot"
+fi

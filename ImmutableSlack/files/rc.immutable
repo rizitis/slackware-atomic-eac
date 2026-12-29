@@ -1,0 +1,258 @@
+#!/bin/bash
+#
+# rc.immutable: ImmutableSlack boot/shutdown helper.
+# Installed as /usr/libexec/immutableslack/rc.immutable (part of the
+# read-only image, so it is replaced on every A/B update).
+#
+#   rc.immutable start    called from rc.S, sets up /persist and overlays
+#   rc.immutable stop     called from rc.6 before "umount -a", leaves
+#                         /persist read-only and clean
+#   rc.immutable boot-ok  called from rc.M before rc.local: a new slot
+#                         that GRUB was trying has started, so it
+#                         becomes the default (see atomic-boot.sh; on
+#                         an EAC image systemd-boot, atomic-sdboot.sh)
+#
+
+PATH=/usr/sbin:/sbin:/usr/bin:/bin
+. /usr/share/slackware-atomic/atomic-disk.sh
+. /usr/share/slackware-atomic/atomic-boot.sh
+. /usr/share/slackware-atomic/atomic-sdboot.sh
+
+UPPER_ETC=/persist/overlay/etc_upper
+# EAC image: Epic's installer writes its two unit files here
+UNITS=/usr/lib/systemd/system
+# The lower directory of the overlays changes with every update (slot A,
+# slot B). Some kernels (CachyOS's) turn these features on by default:
+# "index" then refuses the mount in the other slot, and "metacopy" and
+# "redirect_dir" leave files in the upper directory that only make sense
+# over the old one.
+OVL_OPTS=index=off,metacopy=off,redirect_dir=off
+OVL_FAILED=
+
+# repair_shell "what went wrong" "example command" ["example command"]
+repair_shell() {
+  local msg=$1
+  shift
+  echo
+  echo "***********************************************************"
+  echo "*** $msg"
+  echo "*** /persist (home, /etc and /var changes) is NOT mounted."
+  echo "*** Fix it from this shell, for example:"
+  for c in "$@" ; do
+    echo "***   $c"
+  done
+  echo "*** Type 'exit' or press Ctrl-D to reboot when done."
+  echo "***********************************************************"
+  echo
+  PS1="(Repair /persist) \#"; export PS1
+  sulogin
+  echo "Rebooting system."
+  reboot -f
+}
+
+# The four account files must always be in the /etc overlay together:
+# if only passwd is there, shadow and group come from each new image and
+# no longer match it. Copy the missing ones up before the overlay is
+# mounted (on first boot this copies all four from the image).
+copy_up_ids() {
+  local f
+  for f in passwd shadow group gshadow ; do
+    if [ ! -f $UPPER_ETC/$f -a -f /etc/$f ]; then
+      cp -a /etc/$f $UPPER_ETC/$f
+    fi
+  done
+}
+
+# Add users/groups that exist in the new image but are missing from the
+# persistent copies in the /etc overlay. Existing lines are never changed.
+merge_ids() {
+  local f new newusers=
+  # passwd/group: add missing names, skip if the numeric id is taken
+  for f in passwd group ; do
+    [ -f $UPPER_ETC/$f -a -f /etc/$f ] || continue
+    new=$(awk -F: 'NR==FNR { n[$1]; id[$3]; next }
+      ($1 in n) { next }
+      ($3 in id) { print "rc.immutable: not adding " $1 " to /etc/'$f' (id " $3 " in use)" > "/dev/stderr"; next }
+      { print }' $UPPER_ETC/$f /etc/$f)
+    if [ -n "$new" ]; then
+      printf '%s\n' "$new" >> $UPPER_ETC/$f
+      echo "rc.immutable: added to /etc/$f: $(echo "$new" | cut -f 1 -d : | tr '\n' ' ')"
+      [ $f = passwd ] && newusers=$(echo "$new" | cut -f 1 -d : | tr '\n' ' ')
+    fi
+  done
+  # group/gshadow: put the users just added into the groups the image
+  # gives them. Only these users are added to existing groups, nothing
+  # else in those lines changes. (New groups come whole from the image.)
+  if [ -n "$newusers" ]; then
+    for f in group gshadow ; do
+      [ -f $UPPER_ETC/$f -a -f /etc/$f ] || continue
+      awk -F: -v OFS=: -v new="$newusers" -v f=$f '
+        BEGIN { n = split(new, a, " "); for (i = 1; i <= n; i++) nu[a[i]] }
+        NR==FNR { img[$1] = $4; next }
+        ($1 in img) {
+          split("", h); k = split($4, have, ","); for (i = 1; i <= k; i++) h[have[i]]
+          m = split(img[$1], im, ",")
+          for (i = 1; i <= m; i++) {
+            if ((im[i] in nu) && !(im[i] in h)) {
+              $4 = ($4 == "" ? im[i] : $4 "," im[i]); h[im[i]]
+              if (f == "group") print "rc.immutable: added " im[i] " to group " $1 > "/dev/stderr"
+            }
+          }
+        }
+        { print }' /etc/$f $UPPER_ETC/$f > $UPPER_ETC/$f.new &&
+      cat $UPPER_ETC/$f.new > $UPPER_ETC/$f
+      rm -f $UPPER_ETC/$f.new
+    done
+  fi
+  # shadow/gshadow: add missing names that now exist in passwd/group
+  for f in shadow:passwd gshadow:group ; do
+    set -- ${f%:*} ${f#*:}
+    [ -f $UPPER_ETC/$1 -a -f /etc/$1 ] || continue
+    if [ -f $UPPER_ETC/$2 ]; then ids=$UPPER_ETC/$2 ; else ids=/etc/$2 ; fi
+    new=$(awk -F: 'FILENAME==ARGV[1] { ok[$1]; next }
+      FILENAME==ARGV[2] { have[$1]; next }
+      ($1 in ok) && !($1 in have) { print }' $ids $UPPER_ETC/$1 /etc/$1)
+    if [ -n "$new" ]; then
+      printf '%s\n' "$new" >> $UPPER_ETC/$1
+    fi
+  done
+}
+
+# ovl DIR NAME: mount the overlay NAME of /persist on DIR
+ovl() {
+  mount -t overlay overlay \
+    -o lowerdir=$1,upperdir=/persist/overlay/$2_upper,workdir=/persist/overlay/$2_work,$OVL_OPTS $1 ||
+    OVL_FAILED="$OVL_FAILED $1"
+}
+
+# Every overlay is there. Without them the system is not usable, so a new
+# slot must not count as started (boot-ok).
+ovl_ok() {
+  local d dirs="/etc /var /opt"
+  sb_image "" && dirs="$dirs $UNITS"
+  for d in $dirs ; do
+    awk -v d=$d '$2 == d { t = $3 } END { exit t != "overlay" }' /proc/mounts || return 1
+  done
+}
+
+start() {
+  # Check /persist before using it:
+  # Only on the disk the system booted from: another disk (a USB stick,
+  # a second install) can have partitions of the same names.
+  PERSIST_DEV=$(ad_part SLACK_PERSIST)
+  if [ -z "$PERSIST_DEV" ]; then
+    repair_shell "No partition named SLACK_PERSIST (or more than one) on /dev/$(ad_disk)." \
+      "lsblk -o NAME,SIZE,LABEL,PARTLABEL   (find the persist partition)" \
+      "parted /dev/$(ad_disk) name 4 SLACK_PERSIST   (if partition 4 is it)"
+  fi
+  echo "Checking /persist ($PERSIST_DEV):"
+  e2fsck -C 0 -p $PERSIST_DEV
+  RETVAL=$?
+  if [ $RETVAL -ge 4 ]; then
+    repair_shell "The check of /persist found errors it could not fix." \
+      "e2fsck -f -y $PERSIST_DEV"
+  elif [ $RETVAL -ge 2 ]; then
+    echo "*** /persist was repaired. The system will now reboot. ***"
+    reboot -f
+  fi
+
+  mount -t ext4 -o rw,noatime $PERSIST_DEV /persist || repair_shell "Could not mount /persist." \
+    "dmesg | tail                         (see why)" \
+    "e2fsck -f -y $PERSIST_DEV"
+  EFI_DEV=$(ad_part EFI)
+  if [ -n "$EFI_DEV" ]; then
+    mount -t vfat -o rw,noatime $EFI_DEV /boot/efi || echo "rc.immutable: WARNING: could not mount /boot/efi"
+  else
+    echo "rc.immutable: WARNING: no partition named EFI on /dev/$(ad_disk), /boot/efi not mounted"
+  fi
+
+  mkdir -p /persist/home /persist/root /persist/usr_local
+  mkdir -p /persist/overlay/etc_upper /persist/overlay/etc_work
+  mkdir -p /persist/overlay/var_upper /persist/overlay/var_work
+  mkdir -p /persist/overlay/opt_upper /persist/overlay/opt_work
+
+  # First boot: seed the persistent dirs from the image.
+  # (/opt is an overlay since v4.2, so packages in a new image show up
+  # there. Up to v4.1 it was a bind of /persist/opt, which is no longer
+  # used; its files are left where they are.)
+  for d in root home usr_local ; do
+    if [ ! -f /persist/$d/.initialized ]; then
+      src=/${d/_//}
+      cp -a $src/. /persist/$d/ 2> /dev/null
+      touch /persist/$d/.initialized
+    fi
+  done
+
+  copy_up_ids
+  merge_ids
+
+  mount --bind /persist/home /home
+  mount --bind /persist/root /root
+  mount --bind /persist/usr_local /usr/local
+  ovl /etc etc
+  ovl /var var
+  ovl /opt opt
+  if sb_image "" ; then
+    mkdir -p /persist/overlay/units_upper /persist/overlay/units_work
+    ovl $UNITS units
+  fi
+  if [ -n "$OVL_FAILED" ]; then
+    echo
+    echo "*** The overlays could not be mounted:$OVL_FAILED"
+    echo "*** These directories are read-only now. Why: dmesg | grep overlay"
+    # A new slot that systemd-boot is trying: use up the try, so that it
+    # goes back to the other slot by itself.
+    if sb_image "" && [ -n "$(sb_tries "$(sb_file /boot/efi "$(ad_slot)")")" ]; then
+      echo "*** This slot is new and does not work. Restarting in 15 seconds;"
+      echo "*** after $SB_TRIES tries the other slot starts."
+      sleep 15
+      umount /boot/efi
+      sync
+      reboot -f
+    fi
+    echo "*** To go to the other slot: slack-atomic rollback, then reboot"
+    echo
+  fi
+
+  # SSH host keys are made here once and kept in the /etc overlay:
+  if [ -x /usr/bin/ssh-keygen ]; then
+    /usr/bin/ssh-keygen -A
+  fi
+
+  mkdir -p /var/lib/sddm /var/lib/xdm
+  id sddm > /dev/null 2>&1 && chown -R sddm:sddm /var/lib/sddm
+}
+
+stop() {
+  # Called before "umount -a": once /persist leaves the mount table its
+  # filesystem stays open under the /etc overlay and is never closed.
+  mountpoint -q /persist || return 0
+  sync
+  if mount -o remount,ro /persist 2> /dev/null ; then
+    return 0
+  fi
+  # Not allowed with the overlays on top: take down what we can first.
+  sb_image "" && umount $UNITS 2> /dev/null
+  umount /var /opt /usr/local /root /home 2> /dev/null
+  mount -o remount,ro /etc 2> /dev/null
+  sync
+  mount -o remount,ro /persist || echo "rc.immutable: WARNING: could not remount /persist read-only"
+}
+
+case "$1" in
+  start) start ;;
+  stop) stop ;;
+  boot-ok)
+    if ! ovl_ok ; then
+      echo "rc.immutable: overlays missing, this slot does not count as started"
+      exit 1
+    fi
+    if sb_image "" ; then
+      if mountpoint -q /boot/efi && SLOT=$(ad_slot) ; then
+        sb_boot_ok /boot/efi $SLOT
+      fi
+    else
+      ab_boot_ok
+    fi ;;
+  *) echo "usage: $0 start|stop|boot-ok" ; exit 1 ;;
+esac

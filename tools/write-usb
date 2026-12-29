@@ -1,0 +1,206 @@
+#!/bin/bash
+#
+# tools/write-usb (./atomic usb): write a disk image built by this repository to a USB
+# disk (stick), asking which image and which disk.
+#
+#   ./atomic usb [/dev/sdX]     (as root: su -c "./atomic usb")
+#
+# Images it offers (the ones that exist):
+#   ImmutableSlack: output_immutableslack/_.disk.full, output_i686/_.disk.full
+#
+# Only USB disks are offered (TRAN usb), never a disk with something
+# mounted. Everything on the disk is lost; it asks for the disk name
+# before it writes.
+#
+# For an ImmutableSlack image it can grow /persist (SLACK_PERSIST, the last
+# partition) to the end of the disk.
+#
+# An image that was booted in a VM with writes kept (qemu-boot ... keep)
+# carries that VM's keys, machine-id and settings on its /persist. It is checked and you are asked before such an image is
+# written.
+
+set -euo pipefail
+PATH=/usr/sbin:/sbin:/usr/bin:/bin
+
+REPO="$(cd "$(dirname "$0")/.." && pwd)"
+
+die() { echo "atomic usb: $*" >&2; exit 1; }
+
+[ "$(id -u)" -eq 0 ] || die "run it as root, e.g.: su -c \"./atomic usb\""
+[ $# -le 1 ] || die "usage: $0 [/dev/sdX]"
+for t in lsblk blockdev dd losetup mount umount partx sgdisk; do
+    command -v "$t" >/dev/null || die "$t not found"
+done
+
+# ask "question" "choice 1" "choice 2" ...: prints the number picked
+ask() {
+    local q=$1 n i ans
+    shift
+    n=$#
+    echo >&2
+    echo "$q" >&2
+    i=1
+    for c in "$@"; do
+        echo "  $i) $c" >&2
+        i=$((i + 1))
+    done
+    while :; do
+        printf "Choice [1-%d]: " "$n" >&2
+        read -r ans || die "no answer, nothing done"
+        case "$ans" in
+            ''|*[!0-9]*) ;;
+            *) [ "$ans" -ge 1 ] && [ "$ans" -le "$n" ] && { echo "$ans"; return; } ;;
+        esac
+    done
+}
+
+usb_disks() {
+    lsblk -dnpo NAME,TYPE,TRAN | awk '$2 == "disk" && $3 == "usb" { print $1 }'
+}
+# A disk given on the command line is checked before anything is asked:
+DEV=""
+if [ $# -eq 1 ]; then
+    DEV=$1
+    [ -b "$DEV" ] || die "$DEV is not a block device"
+    usb_disks | grep -qx "$DEV" || die "$DEV is not a whole USB disk (lsblk -d -o NAME,TYPE,TRAN)"
+fi
+
+# --- The image ---
+. "$REPO/tools/images.sh"
+mapfile -t IMGS < <(ai_find ImmutableSlack/output_immutableslack/_.disk.full ImmutableSlack/output_i686/_.disk.full)
+[ ${#IMGS[@]} -gt 0 ] || die "no disk image found. Build one first: su -c \"./atomic build\" (full build)"
+IMG=$(ai_pick "images" "${IMGS[@]}") || die "no answer, nothing done"
+case "$IMG" in
+    */_.disk.full) KIND=immutable; DATA_PART=4; DATA_LABEL=SLACK_PERSIST ;;
+esac
+IMG_BYTES=$(stat -c %s "$IMG")
+
+# The data partition of a fresh image is empty (only lost+found). If it
+# has more, the image was booted with its writes kept.
+if [ -n "$DATA_PART" ]; then
+    CHK=$(mktemp -d /tmp/atomic-write-usb.XXXXXX)
+    LOOP=$(losetup --find --show --read-only --partscan "$IMG")
+    used=""
+    for _ in 1 2 3 4 5; do
+        [ -b "${LOOP}p$DATA_PART" ] && break
+        partx -u "$LOOP" 2>/dev/null || true
+        sleep 1
+    done
+    if [ -b "${LOOP}p$DATA_PART" ] && mount -o ro,noload "${LOOP}p$DATA_PART" "$CHK" 2>/dev/null; then
+        used=$(ls -A "$CHK" | grep -vx lost+found | head -n 5 | tr '\n' ' ' || true)
+        umount "$CHK"
+        losetup -d "$LOOP"
+        rmdir "$CHK"
+    else
+        losetup -d "$LOOP"
+        rmdir "$CHK"
+        die "could not read $DATA_LABEL in ${IMG#$REPO/}"
+    fi
+    if [ -n "$used" ]; then
+        echo
+        echo "WARNING: $DATA_LABEL in ${IMG#$REPO/} is not empty ($used)."
+        echo "  The image was booted (in a VM, with its writes kept): the disk would"
+        echo "  get that system's SSH keys, machine-id, DHCP id and settings."
+        echo "  A new build (./atomic build) gives a clean image."
+        printf "Write it anyway? [yes/no]: "
+        read -r ans || ans=no
+        [ "$ans" = yes ] || die "nothing done"
+    fi
+fi
+
+# --- The disk ---
+if [ -n "$DEV" ]; then
+    :
+else
+    DISKS=()
+    while read -r d; do
+        [ -n "$d" ] && DISKS+=("$d")
+    done < <(usb_disks)
+    [ ${#DISKS[@]} -gt 0 ] || die "no USB disk found (plug the stick in, then run it again)"
+    SHOWN=()
+    for d in "${DISKS[@]}"; do
+        SHOWN+=("$d   $(lsblk -dno SIZE "$d" | tr -d ' ')  $(lsblk -dno MODEL "$d" | sed 's/ *$//')")
+    done
+    if [ ${#DISKS[@]} -eq 1 ]; then
+        DEV=${DISKS[0]}
+    else
+        n=$(ask "Which USB disk?" "${SHOWN[@]}")
+        DEV=${DISKS[$((n - 1))]}
+    fi
+fi
+if lsblk -nro MOUNTPOINT "$DEV" | grep -q .; then
+    lsblk -o NAME,SIZE,LABEL,MOUNTPOINTS "$DEV"
+    die "something on $DEV is mounted: unmount it first"
+fi
+DEV_BYTES=$(blockdev --getsize64 "$DEV")
+[ "$DEV_BYTES" -ge "$IMG_BYTES" ] ||
+    die "$DEV ($((DEV_BYTES / 1024 / 1024)) MB) is smaller than the image ($((IMG_BYTES / 1024 / 1024)) MB)"
+
+GROW=no
+if [ "$KIND" = immutable ] && [ "$DEV_BYTES" -gt $((IMG_BYTES + 64 * 1024 * 1024)) ]; then
+    for t in parted e2fsck resize2fs; do
+        command -v "$t" >/dev/null || die "$t not found (needed to grow /persist)"
+    done
+    n=$(ask "Grow /persist (SLACK_PERSIST) to the end of $DEV?" \
+            "yes (to boot and use the system from this disk)" \
+            "no (e.g. a stick only for slack-atomic install)")
+    [ "$n" = 1 ] && GROW=yes
+fi
+
+NAME=$(basename "$DEV")
+echo
+echo "=================================================================="
+echo " Image: ${IMG#$REPO/}"
+echo " Size:  $((IMG_BYTES / 1024 / 1024)) MB   Made: $(date -r "$IMG" '+%F %T')"
+echo " Disk:  $DEV   $(lsblk -dno SIZE "$DEV" | tr -d ' ')  $(lsblk -dno MODEL "$DEV" | sed 's/ *$//')  (usb)"
+[ "$KIND" = immutable ] && echo " Grow /persist to the end of the disk: $GROW"
+echo "=================================================================="
+lsblk -o NAME,SIZE,FSTYPE,LABEL "$DEV"
+echo
+echo "EVERYTHING on $DEV is lost."
+printf "Type the disk name (%s) to write: " "$NAME"
+read -r ans || ans=""
+[ "$ans" = "$NAME" ] || die "nothing done"
+
+dd if="$IMG" of="$DEV" bs=4M status=progress conv=fsync
+sync
+
+part() {
+    case "$DEV" in
+        *[0-9]) echo "${DEV}p$1" ;;
+        *) echo "$DEV$1" ;;
+    esac
+}
+
+if [ "$KIND" != iso ]; then
+    # Move the backup GPT from the end of the image to the end of the disk.
+    # Else an old backup GPT from an earlier write stays there and does not
+    # match the new table, and parted refuses to grow partition 4.
+    sgdisk -e "$DEV" >/dev/null
+    # New random GUIDs for the disk and its partitions: the image's are
+    # the same on every disk written from it, and GRUB boots a slot by
+    # its partition GUID.
+    sgdisk -G "$DEV" >/dev/null
+fi
+# The kernel still has the old partition table after dd:
+partx -u "$DEV" 2>/dev/null || true
+
+if [ "$GROW" = yes ]; then
+    echo "=== Growing /persist to the end of $DEV"
+    parted -s "$DEV" resizepart 4 100%
+    partx -u "$DEV" 2>/dev/null || true
+    udevadm settle 2>/dev/null || true
+    e2fsck -f -p "$(part 4)" || [ $? -le 1 ] || die "e2fsck of $(part 4) failed"
+    resize2fs "$(part 4)" || die "resize2fs of $(part 4) failed"
+fi
+
+# lsblk reads the labels from udev, which may not have seen the new
+# partitions yet:
+udevadm settle 2>/dev/null || true
+echo
+lsblk -o NAME,SIZE,LABEL,PARTLABEL "$DEV"
+echo
+echo "Done. $DEV can be removed."
+case "$KIND" in
+    immutable) echo "Boot it (UEFI or BIOS). To install from it on a disk: slack-atomic install." ;;
+esac

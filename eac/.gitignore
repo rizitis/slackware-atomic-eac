@@ -1,0 +1,18 @@
+# Files downloaded from Epic and CachyOS. They are not ours to redistribute and
+# the scripts fetch them again.
+epic/
+eac-boot/packages/
+eac-boot/staging/
+eac-boot/staging.previous/
+eac-boot/staging.new/
+
+# Personal notes for one machine (disk IDs, backup paths).
+cachyos-eac-dualboot-plan.md
+gentoo-eac-procedure.md
+
+__pycache__/
+*.pyc
+
+# NVIDIA's driver, downloaded by get-files
+nvidia/*.run
+nvidia/old/

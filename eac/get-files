@@ -1,0 +1,98 @@
+#!/bin/bash
+#
+# eac/get-files: what the eac build needs that is not in this repository.
+# Run it as your normal user, after the clone and again whenever CachyOS
+# builds a new EAC kernel (./atomic build then stops with a driver
+# mismatch). It changes nothing on the system, only eac/nvidia/.
+#
+#   ./eac/get-files
+#
+# 1. Asks CachyOS (eac-boot/fetch-cachyos-eac --list) for which NVIDIA
+#    driver its signed modules are built.
+# 2. Downloads that NVIDIA-Linux-x86_64-VERSION.run from NVIDIA into
+#    eac/nvidia/, checked with NVIDIA's own .sha256sum. A .run of another
+#    version moves to eac/nvidia/old/: the build needs exactly one.
+# 3. Checks that ImmutableSlack/custom_pkgs/ has the packages sbctl,
+#    sbsigntools and minisign (built from SlackBuilds.org: it does not
+#    build them).
+#
+# CachyOS's kernel, modules and boot manager are fetched by ./atomic
+# build itself. Epic's service and launcher are downloaded on the USB
+# stick (eac-setup, the Fortnite menu entry).
+
+set -euo pipefail
+export LC_ALL=C
+
+EAC="$(cd "$(dirname "$0")" && pwd)"
+REPO="$(cd "$EAC/.." && pwd)"
+NV_DIR="$EAC/nvidia"
+PKG_DIR="$REPO/ImmutableSlack/custom_pkgs"
+NV_URL=https://download.nvidia.com/XFree86/Linux-x86_64
+
+die() { echo "get-files: $*" >&2; exit 1; }
+
+[ "$(id -u)" -ne 0 ] || die "run it as your normal user, not as root"
+for t in curl sha256sum bsdtar openssl modinfo; do
+    command -v "$t" > /dev/null || PATH=$PATH:/sbin:/usr/sbin command -v "$t" > /dev/null ||
+        die "$t is not installed"
+done
+
+echo "=== 1. Which NVIDIA driver CachyOS's modules are built for"
+LIST=$(EAC_NVIDIA=yes "$EAC/eac-boot/fetch-cachyos-eac" --list) || {
+    echo "$LIST"
+    die "eac-boot/fetch-cachyos-eac --list failed (see above)"
+}
+NV=$(printf '%s\n' "$LIST" | sed -n 's/^ *NVIDIA driver it is built for: *\([0-9][0-9.]*\).*/\1/p' | head -n 1)
+[ -n "$NV" ] || { echo "$LIST"; die "CachyOS's index does not say which NVIDIA driver its modules need"; }
+echo "CachyOS's modules: NVIDIA $NV"
+
+echo
+echo "=== 2. The NVIDIA driver $NV"
+mkdir -p "$NV_DIR"
+RUN="NVIDIA-Linux-x86_64-$NV.run"
+for f in "$NV_DIR"/NVIDIA-Linux-x86_64-*.run; do
+    [ -f "$f" ] || continue
+    [ "${f##*/}" = "$RUN" ] && continue
+    mkdir -p "$NV_DIR/old"
+    mv "$f" "$NV_DIR/old/"
+    echo "Moved ${f##*/} to eac/nvidia/old/ (the build takes exactly one driver)."
+done
+SUM=$(curl -fsSL --retry 3 "$NV_URL/$NV/$RUN.sha256sum") || die "cannot get $NV_URL/$NV/$RUN.sha256sum"
+SUM=${SUM%% *}
+[[ "$SUM" =~ ^[0-9a-f]{64}$ ]] || die "$RUN.sha256sum from NVIDIA has no sha256 in it"
+if [ -f "$NV_DIR/$RUN" ] && [ "$(sha256sum < "$NV_DIR/$RUN" | cut -c1-64)" = "$SUM" ]; then
+    echo "eac/nvidia/$RUN is already here and matches NVIDIA's sha256."
+else
+    rm -f "$NV_DIR/$RUN" "$NV_DIR/$RUN.part"
+    echo "Downloading $NV_URL/$NV/$RUN ..."
+    curl -fL --retry 3 --progress-bar -o "$NV_DIR/$RUN.part" "$NV_URL/$NV/$RUN" || {
+        rm -f "$NV_DIR/$RUN.part"
+        die "the download failed"
+    }
+    [ "$(sha256sum < "$NV_DIR/$RUN.part" | cut -c1-64)" = "$SUM" ] || {
+        rm -f "$NV_DIR/$RUN.part"
+        die "the download does not match NVIDIA's sha256: removed, nothing kept"
+    }
+    mv "$NV_DIR/$RUN.part" "$NV_DIR/$RUN"
+    chmod 0755 "$NV_DIR/$RUN"
+    echo "eac/nvidia/$RUN: downloaded, sha256 good."
+fi
+
+echo
+echo "=== 3. Packages from SlackBuilds.org in ImmutableSlack/custom_pkgs/"
+missing=0
+for p in sbctl sbsigntools minisign; do
+    f=$(ls "$PKG_DIR"/$p-[0-9]*.t?z 2> /dev/null | head -n 1 || true)
+    if [ -n "$f" ]; then
+        echo "  [ OK ] $p: ${f##*/}"
+    else
+        echo "  [MISS] $p: build it from https://slackbuilds.org/ and put the package in ImmutableSlack/custom_pkgs/"
+        missing=1
+    fi
+done
+echo
+if [ "$missing" -eq 1 ]; then
+    echo "Not ready yet: a package above is missing. Then: su -c \"./atomic build\""
+    exit 1
+fi
+echo "Ready. Next: su -c \"./atomic build\" (ImmutableSlack, profile eac)."

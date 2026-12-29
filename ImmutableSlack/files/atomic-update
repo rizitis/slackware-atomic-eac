@@ -1,0 +1,180 @@
+#!/bin/bash
+#
+# atomic-update: write a new root image to the inactive slot.
+#
+#   atomic-update - SUM MAP SIZE
+#
+#   MAP   the block map of the image (made by atomic-publish-update or
+#         atomic-send-update): the ranges that hold data, "OFFSET LENGTH"
+#   SUM   sha512 or sha256 sum of the data of those ranges
+#   SIZE  the size of the image in bytes: must be the size of the slot
+#   The data of the ranges comes on stdin, one range after the other.
+#
+# Only the ranges are written; the rest of the slot keeps what it had
+# (free blocks, never read by the read-only ext4). Then the ranges are
+# read back from the slot and checked against SUM, and the filesystem
+# with e2fsck -fn (read only). Only after both, GRUB is told to try the
+# new slot: at the next boot it starts it (up to 3 times), and the slot
+# becomes the default once it has started (rc.M, rc.immutable boot-ok
+# or rc.nano boot-ok). If it does not start, GRUB goes back to the old
+# slot. By hand: the other slot in the GRUB menu, or slot-rollback.
+#
+# A disk made before GRUB had two stages (see atomic-boot.sh) gets
+# stage 1 here, once, from the new image, before the new slot is tried.
+# Until then the new slot simply becomes the default, as before.
+#
+# On an EAC image there is no GRUB: the kernel and initrd of the new
+# image are copied to the EFI partition and systemd-boot counts the
+# tries (see atomic-sdboot.sh).
+
+set -e
+PATH=/usr/sbin:/sbin:/usr/bin:/bin
+
+GRUBENV=/boot/efi/EFI/BOOT/grub/grubenv
+. /usr/share/slackware-atomic/atomic-map.sh
+. /usr/share/slackware-atomic/atomic-disk.sh
+. /usr/share/slackware-atomic/atomic-boot.sh
+. /usr/share/slackware-atomic/atomic-sdboot.sh
+
+die() { echo "atomic-update: $*" >&2 ; exit 1 ; }
+
+[ "$(id -u)" = 0 ] || die "must be run as root"
+
+[ $# -eq 4 ] && [ "$1" = "-" ] || die "usage: atomic-update - SUM MAP SIZE   (data on stdin; from ./atomic send on the build host, or slack-atomic update)"
+SUM="$2"
+MAP="$3"
+IMG_SIZE="$4"
+[ -f "$MAP" ] || die "map not found: $MAP"
+# The length of the sum tells which one it is:
+case ${#SUM} in
+  128) SUMPROG=sha512sum ;;
+  64) SUMPROG=sha256sum ;;
+  *) die "not a sha512 or sha256 sum: $SUM" ;;
+esac
+echo "$SUM" | grep -qE '^[0-9a-f]+$' || die "not a sha512 or sha256 sum: $SUM"
+
+mountpoint -q /boot/efi || die "/boot/efi is not mounted"
+EAC=no
+if sb_image "" ; then
+  EAC=yes
+else
+  [ -f $GRUBENV ] || die "$GRUBENV not found"
+fi
+
+# The running slot and the target, both on the disk the system booted
+# from (another disk may have partitions of the same names):
+case "$(ad_slot)" in
+  A) CUR=0 ; TGT=1 ; CUR_N=A ; TGT_N=B ;;
+  B) CUR=1 ; TGT=0 ; CUR_N=B ; TGT_N=A ;;
+  *) die "cannot tell the running slot (/ is not on SLACK_ROOT_A or SLACK_ROOT_B)" ;;
+esac
+
+TGT_NAME=SLACK_ROOT_$TGT_N
+TGT_DEV=$(ad_part $TGT_NAME) || die "no partition named $TGT_NAME on /dev/$(ad_disk), or more than one"
+if findmnt -n -S $TGT_DEV > /dev/null ; then
+  die "$TGT_DEV is mounted"
+fi
+SIZE=$(blockdev --getsize64 $TGT_DEV)
+[ "$IMG_SIZE" = "$SIZE" ] || die "the image is for a slot of $IMG_SIZE bytes, $TGT_DEV has $SIZE"
+am_check "$MAP" "$SIZE" || die "the map is not good, or does not fit in $TGT_DEV ($SIZE bytes): is the image for this slot size?"
+
+echo "Active slot: $CUR_N  Target slot: $TGT_N ($TGT_DEV)"
+
+# Never leave GRUB's default on the slot we are about to overwrite, and
+# no try of a slot from before:
+if [ $EAC = yes ]; then
+  # The running slot must have a good entry before the other one goes:
+  if [ "$(sb_state /boot/efi $CUR_N)" != good ]; then
+    sb_same "" /boot/efi $CUR_N || sb_copy "" /boot/efi $CUR_N || die "cannot copy the kernel of slot $CUR_N to /boot/efi"
+    sb_write /boot/efi $CUR_N "" "$(cat /usr/share/slackware-atomic/build)" || die "cannot write the boot entry of slot $CUR_N"
+  fi
+  sb_remove /boot/efi $TGT_N || die "cannot remove the boot entry of slot $TGT_N"
+else
+  if grub-editenv $GRUBENV list | grep -qx "saved_entry=$TGT" ; then
+    grub-editenv $GRUBENV set saved_entry=$CUR
+  fi
+  if grub-editenv $GRUBENV list | grep -q '^try_entry=.' ; then
+    grub-editenv $GRUBENV set try_entry= try_count=
+  fi
+fi
+
+# The image is labelled SLACK_ROOT_NEW and its superblock is in the first
+# range, so a half written slot is never taken for a root; e2label after
+# the check sets the real label.
+echo "Writing $(( $(am_bytes "$MAP") / 1024 / 1024 )) MB of the slot's $((SIZE / 1024 / 1024)) MB ..."
+am_write $TGT_DEV "$MAP" || die "writing $TGT_DEV failed, slot $TGT_N was NOT activated"
+
+echo "Verifying $TGT_DEV ($SUMPROG) ..."
+GOT=$(am_sum $TGT_DEV "$MAP" $SUMPROG)
+if [ "$GOT" != "$SUM" ]; then
+  die "checksum mismatch, slot $TGT_N was NOT activated"
+fi
+# The sum covers the ranges of the map; e2fsck (read only) checks that
+# the filesystem they make is whole.
+echo "Checking the filesystem of $TGT_DEV (e2fsck -fn, changes nothing) ..."
+am_fsck $TGT_DEV || die "the filesystem check of $TGT_DEV failed, slot $TGT_N was NOT activated"
+
+e2label $TGT_DEV $TGT_NAME
+
+if [ $EAC = yes ]; then
+  MNT=$(mktemp -d)
+  mount -o ro $TGT_DEV $MNT || { rmdir $MNT ; die "cannot mount $TGT_DEV, slot $TGT_N was NOT activated" ; }
+  WHY=
+  if ! sb_image $MNT ; then
+    WHY="the image is not an EAC image"
+  else
+    echo "Copying the kernel and initrd of slot $TGT_N to the EFI partition ..."
+    sb_copy $MNT /boot/efi $TGT_N || WHY="copying the kernel to /boot/efi failed"
+  fi
+  if [ -z "$WHY" ] && ! cmp -s $MNT/boot/eac/systemd-bootx64.efi /boot/efi/EFI/BOOT/BOOTX64.EFI ; then
+    echo "NOTE: this image has another systemd-boot than the disk. Updates do not"
+    echo "  touch it: both slots start through it."
+  fi
+  NEW_BUILD=$(cat $MNT/usr/share/slackware-atomic/build 2> /dev/null || true)
+  umount $MNT ; rmdir $MNT
+  [ -z "$WHY" ] || die "$WHY, slot $TGT_N was NOT activated"
+  sb_write /boot/efi $TGT_N $SB_TRIES "$NEW_BUILD" || die "cannot write the boot entry of slot $TGT_N"
+  echo "Slot $TGT_N is ready. At the next boot systemd-boot starts it (up to $SB_TRIES tries);"
+  echo "it stays the default when it has started. If it does not start, systemd-boot"
+  echo "goes back to slot $CUR_N. By hand: its menu, or slack-atomic rollback."
+  exit 0
+fi
+
+# A disk without stage 1: install it from the new image (once).
+if ! ab_has_stage1 /boot/efi ; then
+  MNT=$(mktemp -d)
+  if mount -o ro $TGT_DEV $MNT ; then
+    if [ -f $MNT/usr/share/slackware-atomic/stage1/stage1.cfg ]; then
+      BIOS_DEV=$(ad_part BIOS) || BIOS_DEV=
+      if [ -z "$BIOS_DEV" ]; then
+        echo "atomic-update: no partition named BIOS on /dev/$(ad_disk), GRUB stage 1 NOT installed" >&2
+      else
+        echo "Installing GRUB stage 1 from the new image ($(cat $MNT/usr/share/slackware-atomic/stage1/grub-version 2> /dev/null)):"
+        echo "  /boot/efi/EFI/BOOT (BOOTX64.EFI, grub/stage1.cfg), $BIOS_DEV, MBR code of /dev/$(ad_disk)"
+        echo "  Do not switch the machine off until this is done."
+        if ab_install_stage1 $MNT/usr/share/slackware-atomic/stage1 /boot/efi /dev/$(ad_disk) $BIOS_DEV ; then
+          echo "GRUB stage 1 installed."
+        else
+          echo "atomic-update: installing GRUB stage 1 FAILED; the old GRUB menu still boots, slot $TGT_N becomes the default the old way" >&2
+        fi
+      fi
+    fi
+    umount $MNT
+  else
+    echo "atomic-update: cannot mount $TGT_DEV to look for GRUB stage 1" >&2
+  fi
+  rmdir $MNT
+fi
+
+if ab_has_stage1 /boot/efi ; then
+  grub-editenv $GRUBENV set try_entry=$TGT try_count=$AB_TRIES try_failed=
+  sync
+  echo "Slot $TGT_N is ready. At the next boot GRUB starts it (up to $AB_TRIES tries);"
+  echo "it becomes the default when it has started. If it does not start, GRUB"
+  echo "goes back to slot $CUR_N. By hand: the GRUB menu, or slack-atomic rollback."
+else
+  grub-editenv $GRUBENV set saved_entry=$TGT
+  sync
+  echo "Slot $TGT_N is ready and is now the default."
+  echo "If it does not work, choose slot $CUR_N in the GRUB menu, or run slack-atomic rollback."
+fi

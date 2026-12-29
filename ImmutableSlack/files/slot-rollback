@@ -1,0 +1,128 @@
+#!/bin/bash
+#
+# slot-rollback: change which slot GRUB boots by default.
+#
+#   slot-rollback          if you run the default slot: make the other
+#                          slot the default (go back after an update)
+#                          if you run the other slot (picked in the GRUB
+#                          menu): make the running slot the default
+#   slot-rollback status   show the running and the default slot
+#
+# Only writes grubenv, from Linux: saved_entry, and it ends a try of a
+# new slot by GRUB (try_entry, see atomic-boot.sh). Takes effect at the
+# next reboot. On an EAC image: the systemd-boot entries on the EFI
+# partition instead (atomic-sdboot.sh).
+
+set -e
+PATH=/usr/sbin:/sbin:/usr/bin:/bin
+
+GRUBENV=/boot/efi/EFI/BOOT/grub/grubenv
+. /usr/share/slackware-atomic/atomic-disk.sh
+. /usr/share/slackware-atomic/atomic-boot.sh
+. /usr/share/slackware-atomic/atomic-sdboot.sh
+
+die() { echo "slack-atomic rollback: $*" >&2 ; exit 1 ; }
+
+name() { [ "$1" = 0 ] && echo A || echo B ; }
+
+[ "$(id -u)" = 0 ] || die "must be run as root"
+mountpoint -q /boot/efi || die "/boot/efi is not mounted"
+sb_image "" || [ -f $GRUBENV ] || die "$GRUBENV not found"
+
+case "$(ad_slot)" in
+  A) CUR=0 ; OTHER=1 ;;
+  B) CUR=1 ; OTHER=0 ;;
+  *) die "cannot tell the running slot (/ is not on SLACK_ROOT_A or SLACK_ROOT_B)" ;;
+esac
+
+# EAC image: systemd-boot
+if sb_image "" ; then
+  ESP=/boot/efi
+  CUR_N=$(name $CUR)
+  OTH_N=$(name $OTHER)
+  WANT=$(sb_wanted $ESP) || die "no boot entry on $ESP"
+  if [ "$1" = "status" ]; then
+    echo "Running slot: $CUR_N"
+    echo "Default slot: $WANT"
+    for s in A B ; do
+      st=$(sb_state $ESP $s)
+      case "$st" in
+        good) ;;
+        none) echo "Slot $s has no boot entry (empty)" ;;
+        bad) echo "Slot $s did not start in $SB_TRIES tries" ;;
+        *) echo "Slot $s is new, systemd-boot tries it ($st tries left)" ;;
+      esac
+    done
+    exit 0
+  elif [ -n "$1" ]; then
+    echo "usage: slack-atomic rollback, or slack-atomic status"
+    exit 1
+  fi
+  if [ "$WANT" != "$CUR_N" ]; then
+    sb_write $ESP $CUR_N "" "$(cat /usr/share/slackware-atomic/build)" || die "cannot write the boot entry"
+    NEW_N=$CUR_N
+  else
+    NEW_N=$OTH_N
+    OTHER_DEV=$(ad_part SLACK_ROOT_$OTH_N) || die "no partition named SLACK_ROOT_$OTH_N on /dev/$(ad_disk)"
+    TRIES=$SB_TRIES
+    [ "$(sb_state $ESP $OTH_N)" != good ] || TRIES=
+    MNT=$(mktemp -d)
+    mount -o ro $OTHER_DEV $MNT || { rmdir $MNT ; die "cannot mount $OTHER_DEV" ; }
+    WHY=
+    if ! sb_image $MNT ; then
+      WHY="slot $OTH_N holds no EAC image"
+    elif ! sb_same $MNT $ESP $OTH_N ; then
+      echo "Copying the kernel of slot $OTH_N to the EFI partition again ..."
+      sb_copy $MNT $ESP $OTH_N || WHY="copying the kernel of slot $OTH_N failed"
+    fi
+    BUILD=$(cat $MNT/usr/share/slackware-atomic/build 2> /dev/null || true)
+    umount $MNT ; rmdir $MNT
+    [ -z "$WHY" ] || die "$WHY, not changing the default"
+    sb_write $ESP $OTH_N "$TRIES" "$BUILD" || die "cannot write the boot entry"
+  fi
+  echo "Default slot is now $NEW_N (was $WANT). Reboot to use it."
+  exit 0
+fi
+
+DEF=$(grub-editenv $GRUBENV list | sed -n 's/^saved_entry=//p')
+[ -n "$DEF" ] || DEF=0
+TRY=$(grub-editenv $GRUBENV list | sed -n 's/^try_entry=//p')
+# A slot that GRUB is to try counts as the default, as it did when
+# atomic-update made the new slot the default at once:
+EFF=$DEF
+[ -z "$TRY" ] || EFF=$TRY
+
+if [ "$1" = "status" ]; then
+  echo "Running slot: $(name $CUR)"
+  echo "Default slot: $(name $DEF)"
+  [ -z "$TRY" ] || echo "GRUB tries slot $(name $TRY) at the next boot"
+  exit 0
+elif [ -n "$1" ]; then
+  echo "usage: slack-atomic rollback, or slack-atomic status"
+  exit 1
+fi
+
+if [ "$EFF" != "$CUR" ]; then
+  # Booted the other slot by hand from the GRUB menu, or an update
+  # not booted yet: keep the running slot.
+  NEW=$CUR
+else
+  NEW=$OTHER
+  # Do not make an empty or broken slot the default:
+  OTHER_DEV=$(ad_part SLACK_ROOT_$(name $OTHER)) || die "no partition named SLACK_ROOT_$(name $OTHER) on /dev/$(ad_disk)"
+  MNT=$(mktemp -d)
+  mount -o ro $OTHER_DEV $MNT || { rmdir $MNT ; die "cannot mount $OTHER_DEV" ; }
+  OK=yes
+  [ -e $MNT/boot/vmlinuz-generic -a -e $MNT/boot/initrd.gz ] || OK=no
+  umount $MNT ; rmdir $MNT
+  [ $OK = yes ] || die "slot $(name $OTHER) has no kernel or initrd, not changing the default"
+fi
+
+if [ -n "$TRY" ]; then
+  grub-editenv $GRUBENV set saved_entry=$NEW try_entry= try_count=
+  echo "GRUB no longer tries slot $(name $TRY)."
+else
+  grub-editenv $GRUBENV set saved_entry=$NEW
+fi
+sync
+echo "Default slot is now $(name $NEW) (was $(name $EFF)). Reboot to use it."

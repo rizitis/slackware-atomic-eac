@@ -1,0 +1,238 @@
+#!/bin/bash
+#
+# atomic-install: install the running ImmutableSlack (for example from a
+# USB stick) on another disk, with the same layout as the disk image:
+#
+#   BIOS boot | EFI | SLACK_ROOT_A | SLACK_ROOT_B | SLACK_PERSIST
+#   (GPT, boots with UEFI or BIOS)
+#
+#   atomic-install [--slot-size SIZE] [--persist-size SIZE] /dev/sdX
+#
+#   --slot-size SIZE      size of each root slot, SLACK_ROOT_A and B, in MB
+#                         or with G (e.g. 8G). Default: the size of the
+#                         running slot. Update images must be built with
+#                         the same size (SLOT_MB_<PROFILE> in
+#                         slackware-atomic.conf), or atomic-update refuses
+#                         them. Bigger slots leave room for a bigger system
+#                         later; the slots cannot grow after the install.
+#   --persist-size SIZE   size of SLACK_PERSIST (/etc, /var, /opt changes,
+#                         /home, /root, /usr/local), in MB, or with G for
+#                         GB (e.g. 20G). Default: the rest of the disk.
+#                         The space after it is left free.
+#
+# The running slot is copied to SLACK_ROOT_A (and its filesystem grown to
+# the slot, if the slot is bigger). SLACK_ROOT_B stays empty
+# until the first atomic-update. SLACK_PERSIST starts empty: nothing of
+# the running system's /persist is copied (no keys, no machine-id, no
+# settings), the first boot makes it as on a new image.
+#
+# Everything on the disk is lost. Remove the disk you started from before
+# you boot the new one: both have the same labels.
+
+set -euo pipefail
+PATH=/usr/sbin:/sbin:/usr/bin:/bin
+
+STAGE1=/usr/share/slackware-atomic/stage1
+. /usr/share/slackware-atomic/atomic-disk.sh
+. /usr/share/slackware-atomic/atomic-boot.sh
+. /usr/share/slackware-atomic/atomic-sdboot.sh
+PERSIST_SIZE=""
+SLOT_SIZE=""
+
+die() { echo "slack-atomic install: $*" >&2; exit 1; }
+
+usage() {
+    echo "usage: slack-atomic install (asks)"
+    echo "       SIZE in MB, or with G for GB (e.g. 8G)"
+    echo "       --slot-size default: the size of the running slot"
+    echo "       --persist-size default: the rest of the disk"
+    exit 1
+}
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --persist-size) [ $# -ge 2 ] || usage; PERSIST_SIZE="$2"; shift 2 ;;
+        --slot-size) [ $# -ge 2 ] || usage; SLOT_SIZE="$2"; shift 2 ;;
+        -h|--help) usage ;;
+        -*) usage ;;
+        *) break ;;
+    esac
+done
+[ $# -eq 1 ] || usage
+DEV="$1"
+
+[ "$(id -u)" -eq 0 ] || die "must be run as root"
+for t in parted wipefs mkfs.vfat mkfs.ext4 e2label blockdev lsblk findmnt \
+         grub-editenv stat partx dd tune2fs e2fsck resize2fs; do
+    command -v "$t" >/dev/null || die "$t not found"
+done
+
+# to_mb OPTION SIZE: SIZE in MB (a number, NNNM or NNNG)
+to_mb() {
+    local n
+    case "$2" in
+        *G) n=${2%G}; case "$n" in ''|*[!0-9]*) n=x ;; *) n=$((n * 1024)) ;; esac ;;
+        *M) n=${2%M} ;;
+        *) n=$2 ;;
+    esac
+    case "$n" in
+        ''|*[!0-9]*) die "$1: '$2' is not a size (MB, or e.g. 8G)" ;;
+    esac
+    echo "$n"
+}
+PERSIST_MB=""
+if [ -n "$PERSIST_SIZE" ]; then
+    PERSIST_MB=$(to_mb --persist-size "$PERSIST_SIZE")
+    [ "$PERSIST_MB" -ge 512 ] || die "--persist-size: at least 512 MB"
+fi
+
+# The running slot, from the GPT name of the root partition (as
+# atomic-update):
+CUR_N=$(ad_slot) || die "this is not a running ImmutableSlack (/ is not on SLACK_ROOT_A or SLACK_ROOT_B)"
+SRC=$(findmnt -n -o SOURCE /) || die "cannot find the device of /"
+[ -b "$SRC" ] || die "/ is not on a block device ($SRC)"
+sb_image "" || { [ -f $STAGE1/stage1.cfg ] && [ -d /boot/grub-slot ]; } ||
+    die "this image has no GRUB stage 1 and 2 ($STAGE1, /boot/grub-slot): it was made before GRUB had two stages"
+
+[ -b "$DEV" ] || die "$DEV is not a block device"
+[ "$(lsblk -dno TYPE "$DEV")" = "disk" ] || die "$DEV is not a whole disk (e.g. /dev/sda, not /dev/sda1)"
+if lsblk -nro MOUNTPOINT "$DEV" | grep -q .; then
+    die "something on $DEV is mounted"
+fi
+# Not the disk we run from (root slot or /persist):
+for p in "$SRC" "$(findmnt -n -o SOURCE /persist 2>/dev/null || true)"; do
+    [ -b "$p" ] || continue
+    d=$(lsblk -dno PKNAME "$p" 2>/dev/null || true)
+    [ "/dev/$d" != "$DEV" ] || die "$DEV is the disk this system runs from"
+done
+
+EFI_PART_MB=256
+# An EAC image has its kernels on the EFI partition:
+sb_image "" && EFI_PART_MB=2048
+SRC_MB=$(( $(blockdev --getsize64 "$SRC") / 1024 / 1024 ))
+SLOT_MB=$SRC_MB
+if [ -n "$SLOT_SIZE" ]; then
+    SLOT_MB=$(to_mb --slot-size "$SLOT_SIZE")
+    [ "$SLOT_MB" -ge "$SRC_MB" ] || die "--slot-size: at least the size of the running slot, $SRC_MB MB"
+fi
+P1_END=$((2 + EFI_PART_MB))
+P2_END=$((P1_END + SLOT_MB))
+P3_END=$((P2_END + SLOT_MB))
+DISK_MB=$(( $(blockdev --getsize64 "$DEV") / 1024 / 1024 ))
+if [ -n "$PERSIST_MB" ]; then
+    P4_END=$((P3_END + PERSIST_MB))
+    # 1 MB at the end for the backup GPT:
+    [ "$DISK_MB" -gt "$P4_END" ] || die "$DEV has ${DISK_MB} MB, ${P4_END} MB and 1 more are needed"
+    P4_END_ARG="${P4_END}MiB"
+    PERSIST_SHOWN="${PERSIST_MB} MB"
+else
+    NEED_MB=$((P3_END + 512 + 1))
+    [ "$DISK_MB" -ge "$NEED_MB" ] || die "$DEV has ${DISK_MB} MB, at least ${NEED_MB} MB are needed"
+    P4_END_ARG="100%"
+    PERSIST_SHOWN="the rest of the disk, about $((DISK_MB - P3_END - 1)) MB"
+fi
+
+part() {
+    case "$DEV" in
+        *[0-9]) echo "${DEV}p$1" ;;
+        *) echo "$DEV$1" ;;
+    esac
+}
+
+NAME=$(basename "$DEV")
+lsblk -o NAME,SIZE,TYPE,TRAN,MODEL,LABEL "$DEV"
+echo
+echo "This ERASES $DEV and installs this ImmutableSlack on it:"
+echo "  EFI ${EFI_PART_MB} MB"
+echo "  SLACK_ROOT_A ${SLOT_MB} MB: a copy of the running slot $CUR_N ($SRC, ${SRC_MB} MB)"
+echo "  SLACK_ROOT_B ${SLOT_MB} MB: empty, for the first update"
+echo "  SLACK_PERSIST: $PERSIST_SHOWN, empty (made at the first boot)"
+if [ "$SLOT_MB" != "$SRC_MB" ]; then
+    echo "Update images for this disk must be built with ${SLOT_MB} MB slots:"
+    echo "  SLOT_MB_MINIMAL or SLOT_MB_DESKTOP (with _I686 for i686) = $SLOT_MB in slackware-atomic.conf"
+fi
+printf "Type the disk name (%s) to go on: " "$NAME"
+read -r answer || answer=""
+[ "$answer" = "$NAME" ] || die "nothing done"
+
+MNT=$(mktemp -d /tmp/atomic-install.XXXXXX)
+cleanup() {
+    set +e
+    umount "$MNT/efi" 2>/dev/null
+    rmdir "$MNT/efi" "$MNT" 2>/dev/null
+}
+trap cleanup EXIT
+
+echo "=== Partitioning $DEV"
+wipefs -q -a "$DEV"
+# The same layout as the builder's disk image: BIOS boot partition
+# (number 5) at 1-2 MiB, made last so that 1-4 keep their numbers.
+parted -s "$DEV" mklabel gpt
+parted -s "$DEV" mkpart primary fat32 2MiB "${P1_END}MiB"
+parted -s "$DEV" set 1 esp on
+parted -s "$DEV" mkpart primary ext4 "${P1_END}MiB" "${P2_END}MiB"
+parted -s "$DEV" mkpart primary ext4 "${P2_END}MiB" "${P3_END}MiB"
+parted -s "$DEV" mkpart primary ext4 "${P3_END}MiB" "$P4_END_ARG"
+parted -s "$DEV" mkpart primary 1MiB 2MiB
+parted -s "$DEV" set 5 bios_grub on
+# The same GPT names as the disk image (atomic-update uses them):
+parted -s "$DEV" name 1 EFI
+parted -s "$DEV" name 2 SLACK_ROOT_A
+parted -s "$DEV" name 3 SLACK_ROOT_B
+parted -s "$DEV" name 4 SLACK_PERSIST
+parted -s "$DEV" name 5 BIOS
+blockdev --rereadpt "$DEV" 2>/dev/null || true
+partx -u "$DEV" 2>/dev/null || true
+udevadm settle 2>/dev/null || true
+for _ in 1 2 3 4 5; do
+    [ -b "$(part 4)" ] && [ -b "$(part 5)" ] && break
+    sleep 1
+done
+[ -b "$(part 4)" ] || die "$(part 4) did not appear"
+[ -b "$(part 5)" ] || die "$(part 5) did not appear"
+[ "$(blockdev --getsize64 "$(part 2)")" -ge "$(blockdev --getsize64 "$SRC")" ] ||
+    die "$(part 2) is smaller than $SRC"
+
+echo "=== Copying slot $CUR_N to SLACK_ROOT_A (${SLOT_MB} MB)"
+# The running slot is mounted read-only (and has the ext4 read-only
+# feature), so a block copy is consistent.
+dd if="$SRC" of="$(part 2)" bs=4M status=progress conv=fsync
+e2label "$(part 2)" SLACK_ROOT_A
+if [ "$SLOT_MB" != "$SRC_MB" ]; then
+    echo "=== Growing SLACK_ROOT_A to ${SLOT_MB} MB"
+    # resize2fs does not work with the ext4 read-only feature on:
+    tune2fs -O ^read-only "$(part 2)" >/dev/null
+    e2fsck -f -p "$(part 2)" || [ $? -le 1 ] || die "e2fsck of $(part 2) failed"
+    resize2fs "$(part 2)" || die "resize2fs of $(part 2) failed"
+    tune2fs -O read-only "$(part 2)" >/dev/null || die "could not set the read-only feature on $(part 2)"
+fi
+
+echo "=== Making filesystems"
+mkfs.vfat -F32 -n EFI "$(part 1)" >/dev/null
+mkfs.ext4 -q -F -L SLACK_ROOT_B "$(part 3)"
+mkfs.ext4 -q -F -L SLACK_PERSIST "$(part 4)"
+
+if sb_image ""; then echo "=== systemd-boot (UEFI only)"; else echo "=== GRUB (UEFI and BIOS)"; fi
+mkdir -p "$MNT/efi"
+mount "$(part 1)" "$MNT/efi"
+mkdir -p "$MNT/efi/EFI/BOOT"
+# GRUB stage 1 (UEFI and BIOS, and 32-bit UEFI if this image has it)
+# and a new grubenv; stage 2 came with the slot copy (/boot/grub-slot):
+if sb_image ""; then
+    sb_new_esp "" "$MNT/efi" || die "installing systemd-boot failed"
+else
+    ab_install_stage1 $STAGE1 "$MNT/efi" "$DEV" "$(part 5)" || die "installing GRUB stage 1 failed"
+fi
+sync
+umount "$MNT/efi"
+
+echo
+lsblk -o NAME,SIZE,LABEL,PARTLABEL "$DEV"
+echo
+echo "Done. Power off, REMOVE the disk this system runs from (it has the"
+if sb_image ""; then
+    echo "same labels), then boot $DEV (UEFI)."
+else
+    echo "same labels), then boot $DEV (UEFI or BIOS)."
+fi
+echo "Updates: slack-atomic update."

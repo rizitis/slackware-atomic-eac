@@ -1,0 +1,296 @@
+#!/bin/bash
+#
+# atomic-pull: get an update image from a web server and give it to
+# atomic-update. For updates published with atomic-publish-update.
+#
+#   atomic-pull [URL]          get the update, asking first (manual)
+#   atomic-pull --check [URL]  only say whether a newer update is there
+#   atomic-pull --auto         for cron: does nothing unless MODE=auto in
+#                              /etc/atomic-pull.conf; no questions, output
+#                              in /var/log/atomic-pull.log
+#
+#   URL   the directory of the published update, e.g.
+#         http://server/updates/slackware-eac-x86_64/
+#         Without it, URL= from /etc/atomic-pull.conf.
+#
+# /etc/atomic-pull.conf (written by atomic-netinstall, changed by the admin):
+#   URL=...            the directory above
+#   MODE=manual        manual: only when the admin runs atomic-pull
+#                      auto: also from cron (/etc/cron.daily/atomic-pull)
+#   AUTO_REBOOT=no     auto only: yes reboots after a good update; with no
+#                      the new slot boots at the next reboot
+#
+# Nothing is written unless:
+#   - the minisign signature of update.sum is good (the public key is in
+#     the image, /usr/share/slackware-atomic/update.pub),
+#   - the signed name is the last part of URL (so another image signed
+#     with the same key is refused),
+#   - the signed build time is newer than the running system's (so an
+#     older image cannot be sent back),
+#   - the other slot does not already have that build (after a rollback,
+#     or with the older slot picked in the GRUB menu, the update is not
+#     written again: slot-rollback goes back to it).
+# The block map (update.map) must have the sha512 that update.sum holds
+# (map=), so it is signed too.
+#
+# Delta: if update.sum has "delta=OLD NEW RECIPE-SHA512 DATA-SHA512" and
+# this system runs build OLD, only delta/OLD-to-NEW/ (recipe.zst and
+# data.zst, their sha512 signed in update.sum) is downloaded, and
+# atomic-delta puts the image together from the running slot and the
+# delta. atomic-update checks the result against the same signed sum as a
+# whole update. If anything of the delta fails, the whole update is
+# downloaded instead. atomic-update writes only the ranges of the
+# map, reads them back, checks them against the signed sum, checks the
+# filesystem (e2fsck) and only then makes the slot GRUB's default.
+
+set -euo pipefail
+PATH=/usr/sbin:/sbin:/usr/bin:/bin
+
+DATA=/usr/share/slackware-atomic
+LIBEXEC=/usr/libexec/slackware-atomic
+. $DATA/atomic-disk.sh
+PUBKEY=$DATA/update.pub
+CONF=/etc/atomic-pull.conf
+LOG=/var/log/atomic-pull.log
+
+ACTION=pull
+case "${1:-}" in
+  --check) ACTION=check ; shift ;;
+  --auto) ACTION=auto ; shift ;;
+  -*) echo "slack-atomic update: unknown option $1" >&2 ; exit 1 ;;
+esac
+
+# In auto mode everything goes to the log, with the time.
+if [ "$ACTION" = auto ]; then
+  exec >> "$LOG" 2>&1
+  echo "=== $(date '+%F %T') slack-atomic update (auto)"
+fi
+
+die() { echo "slack-atomic update: $*" >&2 ; exit 1 ; }
+
+# A value from the configuration file, empty if it is not there.
+conf_value() {
+  [ -f $CONF ] || return 0
+  sed -n "s/^[[:space:]]*$1=//p" $CONF | tail -n 1 | sed 's/^["'\'']//; s/["'\'']$//'
+}
+
+[ "$(id -u)" = 0 ] || die "must be run as root"
+[ $# -le 1 ] || die "usage: slack-atomic update [URL]"
+MODE=$(conf_value MODE)
+AUTO_REBOOT=$(conf_value AUTO_REBOOT)
+if [ "$ACTION" = auto ] && [ "$MODE" != auto ]; then
+  echo "MODE is not auto in $CONF: nothing done"
+  exit 0
+fi
+URL=${1:-$(conf_value URL)}
+[ -n "$URL" ] || die "no URL: give one, or set URL= in $CONF"
+case "$URL" in
+  http://*|https://*) ;;
+  *) die "URL must start with http:// or https://" ;;
+esac
+case "$URL" in
+  */) ;;
+  *) URL="$URL/" ;;
+esac
+NAME=$(basename "$URL")
+case "$NAME" in
+  ""|*[!A-Za-z0-9._-]*) die "cannot take a name from $URL" ;;
+esac
+
+[ -f $PUBKEY ] || die "$PUBKEY not found: this image was built without UPDATE_PUBKEY"
+for t in curl minisign zstd atomic-update flock; do
+  command -v $t > /dev/null || die "$t not found"
+done
+RUNNING_BUILD=$(cat $DATA/build 2> /dev/null || true)
+case "$RUNNING_BUILD" in
+  ""|*[!0-9]*) die "$DATA/build not found or not a number" ;;
+esac
+
+# One atomic-pull at a time (cron and a manual run).
+exec 9> /run/atomic-pull.lock
+flock -n 9 || die "another update (slack-atomic update) is running"
+
+TMP=$(mktemp -d /tmp/atomic-pull.XXXXXX)
+DTMP=
+trap 'rm -rf "$TMP" ${DTMP:+"$DTMP"}' EXIT
+
+get() {
+  curl -fsS --retry 3 --connect-timeout 10 -o "$TMP/$1" "$URL$1" ||
+    die "cannot get $URL$1"
+}
+get update.sum
+get update.sum.minisig2
+
+# -Q prints only the trusted comment: "atomic name=NAME build=SECONDS"
+TC=$(minisign -V -Q -p $PUBKEY -m "$TMP/update.sum" -x "$TMP/update.sum.minisig2") ||
+  die "the signature of update.sum is not good: nothing done"
+read -r tag tname tbuild trest <<< "$TC"
+[ "$tag" = atomic ] && [ -z "${trest:-}" ] || die "unexpected signed comment: $TC"
+SIGNED_NAME=${tname#name=}
+SIGNED_BUILD=${tbuild#build=}
+case "$SIGNED_BUILD" in
+  ""|*[!0-9]*) die "unexpected signed comment: $TC" ;;
+esac
+[ "$SIGNED_NAME" = "$NAME" ] ||
+  die "the server has a signed update for '$SIGNED_NAME', not '$NAME': nothing done"
+if [ "$SIGNED_BUILD" -le "$RUNNING_BUILD" ]; then
+  echo "No newer update: the server has a build of $(date -d @"$SIGNED_BUILD" '+%F %T'), the running system is from $(date -d @"$RUNNING_BUILD" '+%F %T')."
+  exit 0
+fi
+
+# The other slot may already have this build: the running slot is the
+# older one on purpose (slot-rollback, or picked in the GRUB menu). Then
+# nothing is written, also not by cron. If the other slot cannot be read
+# (half written, no filesystem), go on as usual.
+OTHER=
+case "$(ad_slot)" in
+  A) OTHER=B ;;
+  B) OTHER=A ;;
+esac
+OTHER_BUILD=
+if [ -n "$OTHER" ]; then
+  OTHER_DEV=$(ad_part SLACK_ROOT_$OTHER || true)
+  if [ -n "$OTHER_DEV" ] && ! findmnt -n -S "$OTHER_DEV" > /dev/null; then
+    mkdir "$TMP/other"
+    if mount -o ro "$OTHER_DEV" "$TMP/other" 2> /dev/null; then
+      OTHER_BUILD=$(cat "$TMP/other$DATA/build" 2> /dev/null || true)
+      umount "$TMP/other"
+    fi
+  fi
+fi
+if [ -n "$OTHER_BUILD" ] && [ "$OTHER_BUILD" = "$SIGNED_BUILD" ]; then
+  echo "Slot $OTHER already has the build of $(date -d @"$SIGNED_BUILD" '+%F %T') that the server has; this system runs the older slot."
+  echo "Nothing downloaded. To go back to slot $OTHER: slack-atomic rollback, then reboot."
+  exit 0
+fi
+
+SUM=$(head -n 1 "$TMP/update.sum")
+IMG_BYTES=$(sed -n 's/^size=//p' "$TMP/update.sum")
+MAP_SUM=$(sed -n 's/^map=//p' "$TMP/update.sum")
+[ -n "$MAP_SUM" ] && [ -n "$IMG_BYTES" ] ||
+  die "the update on the server is in an older format (no block map): publish it again with ./atomic publish"
+get update.map
+[ "$(sha512sum < "$TMP/update.map" | cut -d ' ' -f 1)" = "$MAP_SUM" ] ||
+  die "update.map does not match the signed update.sum: nothing done"
+
+# A delta from the running build? (Signed in update.sum.)
+DELTA=
+D_OLD= D_NEW= D_RSUM= D_DSUM= D_REST=
+read -r D_OLD D_NEW D_RSUM D_DSUM D_REST <<< "$(sed -n 's/^delta=//p' "$TMP/update.sum" | tail -n 1)" || true
+if [ -n "$D_OLD" ] && [ "$D_OLD" = "$RUNNING_BUILD" ] && [ "$D_NEW" = "$SIGNED_BUILD" ] &&
+   [ ${#D_RSUM} -eq 128 ] && [ ${#D_DSUM} -eq 128 ] && [ -z "$D_REST" ]; then
+  if [ -x $LIBEXEC/atomic-delta ] && command -v python3 > /dev/null; then
+    DELTA="delta/$(date -u -d @"$D_OLD" '+%Y%m%d-%H%M%S')-to-$(date -u -d @"$D_NEW" '+%Y%m%d-%H%M%S')/"
+  fi
+fi
+
+echo "=================================================================="
+echo " Update:   $NAME, built $(date -d @"$SIGNED_BUILD" '+%F %T')"
+echo " Running:  built $(date -d @"$RUNNING_BUILD" '+%F %T')"
+echo " From:     $URL"
+if [ -n "$DELTA" ]; then
+  echo " Delta:    from the running build (only what changed is downloaded)"
+fi
+echo " Signature good."
+echo "=================================================================="
+
+if [ "$ACTION" = check ]; then
+  echo "A newer update is there. Get it with: slack-atomic update${1:+ $URL}"
+  exit 0
+fi
+
+if [ "$ACTION" = pull ]; then
+  echo "atomic-update writes it to the other slot and, if the sum and the"
+  echo "filesystem check pass, boots it next time."
+  printf "Get it? [yes/no]: "
+  read -r ans || ans=no
+  [ "$ans" = yes ] || die "nothing done"
+fi
+
+# No --retry here: a retry would send the image again from the start
+# into the same pipe. A broken download fails the sum check instead.
+CURL_PROGRESS=--progress-bar
+[ "$ACTION" = auto ] && CURL_PROGRESS=--silent
+# No sleep while the slot is written (elogind): the lock is held as long
+# as atomic-update runs, which is the whole download and write.
+INHIBIT=()
+if command -v elogind-inhibit > /dev/null; then
+  INHIBIT=(elogind-inhibit --what=sleep:idle --who=atomic-pull --why="writing an update to the other slot")
+else
+  echo "slack-atomic update: elogind-inhibit not found, sleep is not blocked during the update"
+fi
+# The delta: both files downloaded and checked against the signed sums
+# before anything is written. On any failure: the whole update.
+delta_update() {
+  local base_dev cur mb
+  case "$(ad_slot)" in
+    A|B) cur=$(ad_slot) ;;
+    *) echo "slack-atomic update: cannot tell the running slot" >&2; return 1 ;;
+  esac
+  base_dev=$(ad_part SLACK_ROOT_$cur) || { echo "slack-atomic update: no partition SLACK_ROOT_$cur" >&2; return 1; }
+  # The delta data is kept on disk, not in /tmp (RAM on small machines).
+  DTMP=$(mktemp -d /var/tmp/atomic-delta.XXXXXX) || return 1
+  echo "Downloading the delta ($DELTA) ..."
+  curl -fsS --retry 3 --connect-timeout 10 -o "$TMP/recipe.zst" "${URL}${DELTA}recipe.zst" &&
+    curl -fS $CURL_PROGRESS --retry 3 --connect-timeout 10 -o "$DTMP/data.zst" "${URL}${DELTA}data.zst" ||
+    { echo "slack-atomic update: cannot download the delta" >&2; return 1; }
+  [ "$(sha512sum < "$TMP/recipe.zst" | cut -d ' ' -f 1)" = "$D_RSUM" ] &&
+    [ "$(sha512sum < "$DTMP/data.zst" | cut -d ' ' -f 1)" = "$D_DSUM" ] ||
+    { echo "slack-atomic update: the delta does not match the signed update.sum" >&2; return 1; }
+  zstd -q -dc "$TMP/recipe.zst" > "$TMP/recipe" || { echo "slack-atomic update: the recipe does not decompress" >&2; return 1; }
+  mb=$(( $(stat -c %s "$DTMP/data.zst") / 1024 / 1024 ))
+  echo "Delta good ($mb MB). Putting the image together from slot $cur and the delta ..."
+  local rc
+  set +e
+  zstd -q -dc "$DTMP/data.zst" | $LIBEXEC/atomic-delta "$base_dev" "$TMP/recipe" |
+    "${INHIBIT[@]}" atomic-update - "$SUM" "$TMP/update.map" "$IMG_BYTES"
+  rc=("${PIPESTATUS[@]}")
+  set -e
+  [ "${rc[2]}" -eq 0 ] && return 0
+  [ "${rc[1]}" -ne 0 ] && echo "slack-atomic update: atomic-delta failed (exit ${rc[1]})" >&2
+  echo "slack-atomic update: atomic-update refused the image made from the delta (exit ${rc[2]})" >&2
+  return 1
+}
+
+DONE=
+if [ -n "$DELTA" ]; then
+  if delta_update; then
+    DONE=yes
+  else
+    echo "slack-atomic update: the delta did not work, downloading the whole update instead."
+  fi
+  rm -rf "$DTMP"
+  DTMP=
+fi
+if [ -z "$DONE" ]; then
+  set +e
+  curl -fS $CURL_PROGRESS --connect-timeout 10 "${URL}update.data.zst" | zstd -q -dc |
+    "${INHIBIT[@]}" atomic-update - "$SUM" "$TMP/update.map" "$IMG_BYTES"
+  rc=("${PIPESTATUS[@]}")
+  set -e
+  if [ "${rc[2]}" -ne 0 ]; then
+    [ "${rc[0]}" -ne 0 ] && echo "slack-atomic update: the download failed (curl exit ${rc[0]})" >&2
+    die "atomic-update failed (exit ${rc[2]}): the new slot was NOT activated, the system boots as before"
+  fi
+fi
+
+echo
+if [ -x /usr/libexec/slackware-atomic/atomic-etc ]; then
+  echo "To check your /etc and /opt changes against the new build: slack-atomic etc"
+fi
+if [ "$ACTION" = auto ]; then
+  if [ "$AUTO_REBOOT" = yes ]; then
+    echo "AUTO_REBOOT=yes: rebooting."
+    reboot
+  else
+    echo "Done. The new slot boots at the next reboot."
+  fi
+  exit 0
+fi
+printf "Reboot now? [yes/no]: "
+read -r ans || ans=no
+if [ "$ans" = yes ]; then
+  reboot
+else
+  echo "Not rebooted. The new slot is used at the next reboot."
+fi

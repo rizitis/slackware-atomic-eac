@@ -1,0 +1,415 @@
+#!/bin/bash
+# eac-check: read-only report on whether this boot meets what Easy Anti-Cheat
+# Linux v2 is reported to require. It changes nothing.
+#
+#   ./eac-check      full report as root; as a normal user the root-only
+#                    checks are skipped
+#
+# All [ OK ] here means the system looks right. Whether a game starts is still
+# decided by Easy Anti-Cheat and the game.
+set -u
+export LC_ALL=C PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+EAC_REQ="lockdown=integrity lsm=landlock,lockdown,yama,integrity,bpf iommu.passthrough=0 intel_iommu=on module.sig_enforce=1 sysctl.kernel.kexec_load_disabled=1"
+CA=/usr/share/cachyos-eac/cachyos-eac-ca.crt
+CA_NAME="CachyOS EAC CA"
+LOADER='\EFI\cachyos-eac\systemd-bootx64.efi'
+STATE=/var/lib/eac-slackware/state
+# The EFI system partition: EAC_ESP if set, else the one install-eac-boot used.
+ESP=${EAC_ESP:-$(sed -n 's/^ESP=//p' "$STATE" 2>/dev/null)}
+ESP=${ESP:-/boot/efi}
+EFI_GLOBAL=8be4df61-93ca-11d2-aa0d-00e098032b8c
+
+fails=0
+skips=0
+ok()      { printf '[ OK ] %s\n' "$*"; }
+fail()    { printf '[FAIL] %s\n' "$*"; fails=$((fails + 1)); }
+skip()    { printf '[SKIP] %s\n' "$*"; skips=$((skips + 1)); }
+hint()    { printf '       %s\n' "$*"; }
+section() { printf '\n%s\n' "$*"; }
+
+root=0
+if [ "$(id -u)" -eq 0 ]; then root=1; fi
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+# Value byte of a firmware variable (the first four bytes are attributes).
+efi_byte() {
+    local file=/sys/firmware/efi/efivars/$1-$EFI_GLOBAL
+    [ -r "$file" ] && od -An -tu1 -j4 -N1 "$file" 2>/dev/null | tr -d ' \n'
+}
+common_name() {
+    openssl x509 -inform DER -noout -subject -nameopt multiline 2>/dev/null \
+        | sed -n 's/^ *commonName *= *//p'
+}
+
+# ------------------------------------------------------------------ firmware
+section "Firmware"
+if [ ! -d /sys/firmware/efi ]; then
+    fail "The system was not started in UEFI mode"
+else
+    case "$(efi_byte SecureBoot)" in
+        1) ok "Secure Boot is enabled" ;;
+        0) fail "Secure Boot is disabled" ;;
+        *) fail "The Secure Boot state could not be read" ;;
+    esac
+    case "$(efi_byte SetupMode)" in
+        0) ok "Setup Mode is off (keys are enrolled)" ;;
+        1) fail "The firmware is in Setup Mode (no keys enrolled)" ;;
+        *) fail "The Setup Mode state could not be read" ;;
+    esac
+fi
+if [ "$(cat /sys/class/tpm/tpm0/tpm_version_major 2>/dev/null)" = 2 ]; then
+    ok "TPM 2.0 found"
+    if [ -e /sys/class/tpm/tpm0/pcr-sha256/0 ]; then
+        ok "The TPM's SHA-256 bank is active"
+    else
+        fail "The TPM's SHA-256 bank is not active; enable it in the firmware settings"
+    fi
+else
+    fail "No TPM 2.0 found"
+fi
+
+# -------------------------------------------------------------------- kernel
+section "Kernel"
+release=$(uname -r)
+if [[ "$release" == *-cachyos-eac ]]; then
+    ok "Running CachyOS's EAC kernel ($release)"
+else
+    fail "Running $release, not the EAC kernel"
+    hint "Start the \"Slackware EAC\" firmware entry. The checks below describe the kernel that is running now."
+fi
+cmdline=" $(cat /proc/cmdline) "
+missing=""
+for opt in $EAC_REQ; do
+    [[ "$cmdline" == *" $opt "* ]] || missing+=" $opt"
+done
+if [ -z "$missing" ]; then
+    ok "All EAC kernel options are on the command line"
+else
+    fail "Missing from the kernel command line:$missing"
+fi
+if grep -q '\[integrity\]' /sys/kernel/security/lockdown 2>/dev/null; then
+    ok "Lockdown is in integrity mode"
+else
+    fail "Lockdown is not in integrity mode ($(cat /sys/kernel/security/lockdown 2>/dev/null || echo unreadable))"
+fi
+if tr ',' '\n' < /sys/kernel/security/lsm 2>/dev/null | grep -qx bpf; then
+    ok "BPF LSM is active"
+else
+    fail "BPF LSM is not active"
+fi
+if [ "$(cat /sys/module/module/parameters/sig_enforce 2>/dev/null)" = Y ]; then
+    ok "Module signatures are enforced"
+else
+    fail "Module signatures are not enforced"
+fi
+if [ "$(cat /proc/sys/kernel/kexec_load_disabled 2>/dev/null)" = 1 ]; then
+    ok "kexec is disabled"
+else
+    fail "kexec is not disabled"
+fi
+if [ -e /sys/kernel/btf/vmlinux ]; then
+    ok "Kernel type information (BTF) is available"
+else
+    fail "Kernel type information (BTF) is missing"
+fi
+
+# --------------------------------------------------------------------- IOMMU
+section "IOMMU"
+if ! ls /sys/kernel/iommu_groups/*/type >/dev/null 2>&1; then
+    fail "The IOMMU is off"
+elif ! grep -qx -e DMA -e DMA-FQ /sys/kernel/iommu_groups/*/type; then
+    fail "The IOMMU is in passthrough mode"
+else
+    bypassed=""
+    amd_gpus=""
+    for group in /sys/kernel/iommu_groups/*; do
+        if [ "$(cat "$group/type")" = identity ]; then
+            for device in "$group"/devices/*; do
+                # The kernel keeps some AMD GPUs in this mode by itself.
+                if [ "$(cat "$device/vendor")" = 0x1002 ] && [[ "$(cat "$device/class")" == 0x03* ]]; then
+                    amd_gpus+=" ${device##*/}"
+                else
+                    bypassed+=" ${device##*/}"
+                fi
+            done
+        fi
+    done
+    if [ -n "$amd_gpus" ]; then
+        printf '[WARN] The IOMMU is bypassed by an AMD GPU (kernel default):%s\n' "$amd_gpus"
+    fi
+    if [ -z "$bypassed" ]; then
+        ok "The IOMMU is on and translating for every ${amd_gpus:+other }device"
+    else
+        fail "These devices bypass the IOMMU:$bypassed"
+    fi
+fi
+
+# -------------------------------------------------------------------- NVIDIA
+section "NVIDIA"
+# The driver's version is part of its library's name, whether it came from a
+# package or from NVIDIA's own installer.
+userspace=$(for lib in /usr/lib64/libnvidia-glcore.so.[0-9]*; do
+    if [ -e "$lib" ]; then echo "${lib##*.so.}"; fi
+done | sort -V | tail -1)
+if [ -z "$userspace" ] && [ ! -r /proc/driver/nvidia/version ]; then
+    printf '[ -- ] No NVIDIA driver is installed on this system; nothing to check\n'
+elif [ -r /proc/driver/nvidia/version ]; then
+    module=$(awk '/NVRM version/ { for (i = 1; i <= NF; i++) if ($i ~ /^[0-9]+\.[0-9]+(\.[0-9]+)?$/) { print $i; exit } }' /proc/driver/nvidia/version)
+    if [ -n "$module" ] && [ "$module" = "$userspace" ]; then
+        ok "NVIDIA module and the installed driver are both $module"
+    else
+        fail "NVIDIA module is ${module:-unknown} but the installed driver is ${userspace:-not installed}"
+    fi
+else
+    fail "The NVIDIA module is not loaded"
+    hint "In the EAC boot only modules signed with that kernel load. Check: dmesg | grep -i -E 'nvidia|module verification'"
+fi
+
+# ---------------------------------------------------------------- boot chain
+# The firmware side of this boot. Whether the files on disk are right is under
+# "Installed files" below, because that can be judged from any boot.
+section "Boot chain"
+have_ca=0
+if openssl x509 -in "$CA" -outform DER -out "$tmp/ca.der" 2>/dev/null; then
+    have_ca=1
+else
+    skip "Enrolled certificate and what verified this boot (the certificate file is missing, see Installed files)"
+fi
+
+signed_by_cachyos() {
+    local file=$1 what=$2 count
+    if [ ! -f "$file" ]; then
+        fail "$what is missing ($file)"
+        hint "$repair"
+    elif ! sbverify --cert "$CA" "$file" >/dev/null 2>&1; then
+        fail "$what is not signed by CachyOS ($file)"
+        hint "$repair"
+    else
+        count=$(sbverify --list "$file" 2>/dev/null | grep -c '^signature')
+        if [ "$count" -eq 1 ]; then
+            ok "$what is signed by CachyOS"
+        else
+            fail "$what carries $count signatures; Easy Anti-Cheat accepts exactly one"
+            hint "Something re-signed it (sbctl?). $repair"
+        fi
+    fi
+}
+if [ "$have_ca" -eq 0 ]; then
+    :
+elif [ "$root" -eq 0 ]; then
+    skip "Whether the $CA_NAME is enrolled in the firmware (needs root)"
+elif ! command -v sbctl >/dev/null; then
+    skip "Whether the $CA_NAME is enrolled in the firmware (install sbctl)"
+else
+    found=0
+    if sbctl --disable-landlock --quiet export-enrolled-keys --dir "$tmp/keys" >/dev/null 2>&1; then
+        for der in "$tmp"/keys/DB/*.der "$tmp"/keys/db/*.der; do
+            [ -f "$der" ] || continue
+            if cmp -s "$der" "$tmp/ca.der"; then found=1; fi
+        done
+    elif sbctl list-enrolled-keys 2>/dev/null | grep -qF "$CA_NAME"; then
+        found=1
+    fi
+    if [ "$found" -eq 1 ]; then
+        ok "The $CA_NAME is enrolled in the firmware"
+    else
+        fail "The $CA_NAME is not enrolled in the firmware"
+    fi
+fi
+
+# Which certificates the firmware used to verify this boot. The firmware records
+# each one in the TPM event log as an EV_EFI_VARIABLE_AUTHORITY event whose data
+# is a 16-byte owner ID followed by the certificate.
+if [ "$have_ca" -eq 0 ]; then
+    :
+elif [ "$root" -eq 0 ]; then
+    skip "Which certificate verified this boot (needs root)"
+elif ! command -v tpm2_eventlog >/dev/null; then
+    skip "Which certificate verified this boot (install tpm2-tools)"
+else
+    tpm2_eventlog /sys/kernel/security/tpm0/binary_bios_measurements > "$tmp/eventlog" 2>/dev/null
+    if [ ! -s "$tmp/eventlog" ]; then
+        fail "The TPM event log could not be read"
+    else
+        verified=0
+        others=()
+        while read -r hex; do
+            [ "${#hex}" -gt 32 ] || continue
+            printf '%s' "${hex:32}" | tr 'a-f' 'A-F' | basenc --base16 -d > "$tmp/authority.der" 2>/dev/null
+            if cmp -s "$tmp/authority.der" "$tmp/ca.der"; then
+                verified=1
+            else
+                name=$(common_name < "$tmp/authority.der")
+                others+=("${name:-an entry without a name}")
+            fi
+        done < <(awk '
+            /EventNum:/                             { in_authority = 0 }
+            /EventType:.*EV_EFI_VARIABLE_AUTHORITY/ { in_authority = 1 }
+            in_authority && /VariableData:/         { gsub(/"/, "", $2); print $2; in_authority = 0 }
+        ' "$tmp/eventlog")
+        if [ "$verified" -eq 1 ]; then
+            ok "This boot was verified by the $CA_NAME"
+        elif [ "${#others[@]}" -eq 0 ]; then
+            fail "The firmware recorded no certificate for this boot (Secure Boot off, or files not verified)"
+        else
+            fail "This boot was not verified by the $CA_NAME"
+        fi
+        for name in "${others[@]}"; do
+            case "$name" in
+                Microsoft*) ;;
+                *) printf '[NOTE] This boot was also verified by: %s\n' "$name" ;;
+            esac
+        done
+    fi
+fi
+
+# ----------------------------------------------------------- installed files
+# These can be checked from the normal boot too, before restarting into the EAC boot.
+section "Installed files"
+repair="Repair, as root: ./install-eac-boot"
+installed=$(sed -n 's/^KERNEL_RELEASE=//p' "$STATE" 2>/dev/null)
+if [ "$have_ca" -eq 0 ]; then
+    fail "The certificate file is missing ($CA)"
+    hint "$repair"
+fi
+if [ -z "$installed" ]; then
+    fail "No record of an installed EAC kernel ($STATE)"
+    hint "Run as root: ./install-eac-boot"
+else
+    if [ -d "/lib/modules/$installed/kernel" ]; then
+        ok "The modules of the EAC kernel are in place ($installed)"
+    else
+        fail "The modules of the EAC kernel are missing (/lib/modules/$installed)"
+        hint "Something removed them. $repair"
+    fi
+fi
+
+# The boot files on the EFI partition: all there, signed, and belonging together.
+boot=$ESP/EFI/cachyos-eac
+entry=$ESP/loader/entries/slackware-eac.conf
+if [ "$(findmnt -no TARGET --target "$ESP" 2>/dev/null)" != "$ESP" ]; then
+    skip "The boot files ($ESP is not mounted)"
+elif [ "$root" -eq 0 ] && { [ ! -r "$ESP" ] || [ ! -x "$ESP" ]; }; then
+    skip "The boot files on $ESP (needs root)"
+else
+    if [ "$have_ca" -eq 1 ] && command -v sbverify >/dev/null; then
+        signed_by_cachyos "$boot/systemd-bootx64.efi" "The boot manager"
+        signed_by_cachyos "$boot/vmlinuz" "The kernel"
+    else
+        for pair in "systemd-bootx64.efi:The boot manager" "vmlinuz:The kernel"; do
+            if [ -f "$boot/${pair%%:*}" ]; then
+                ok "${pair#*:} is there"
+            else
+                fail "${pair#*:} is missing ($boot/${pair%%:*})"
+                hint "$repair"
+            fi
+        done
+        if [ "$have_ca" -eq 1 ]; then
+            skip "Signatures of the boot files (install sbsigntools)"
+        fi
+    fi
+    if [ -n "$installed" ] && [ -f "$boot/vmlinuz" ] && [ -r "/lib/modules/$installed/vmlinuz" ]; then
+        if cmp -s "$boot/vmlinuz" "/lib/modules/$installed/vmlinuz"; then
+            ok "The kernel on the EFI partition is the installed EAC kernel"
+        else
+            fail "The kernel on the EFI partition is not the installed EAC kernel ($installed)"
+            hint "$repair"
+        fi
+    fi
+    if [ ! -s "$boot/initrd" ]; then
+        fail "The initramfs is missing or empty ($boot/initrd)"
+        hint "$repair"
+    elif [ "$(od -An -tx1 -N2 "$boot/initrd" 2>/dev/null | tr -d ' \n')" = 4d5a ]; then
+        fail "The initramfs is an EFI program (a unified kernel image), which the kernel cannot use as one"
+        hint "$repair"
+    elif [ -n "$installed" ] && [ -r "/var/lib/eac-slackware/initramfs-$installed.img" ]; then
+        if cmp -s "$boot/initrd" "/var/lib/eac-slackware/initramfs-$installed.img"; then
+            ok "The initramfs is the one built for the installed EAC kernel"
+        else
+            fail "The initramfs on the EFI partition is not the one built for the installed EAC kernel ($installed)"
+            hint "An update that was interrupted can leave it like this. $repair"
+        fi
+    else
+        ok "The initramfs is there"
+    fi
+    if [ ! -f "$entry" ]; then
+        fail "The boot entry is missing ($entry)"
+        hint "$repair"
+    else
+        problems=""
+        for key in linux initrd; do
+            path=$(awk -v key="$key" '$1 == key { print $2; exit }' "$entry")
+            if [ -z "$path" ] || [ ! -f "$ESP$path" ]; then
+                problems+=" its $key line names no file that is there;"
+            fi
+        done
+        options=" $(sed -n 's/^options[[:space:]]*//p' "$entry") "
+        for opt in $EAC_REQ; do
+            [[ "$options" == *" $opt "* ]] || problems+=" option $opt is missing;"
+        done
+        [[ "$options" == *" root="* ]] || problems+=" it has no root= option;"
+        if [ -z "$problems" ]; then
+            ok "The boot entry names files that are there and has the EAC kernel options"
+        else
+            fail "The boot entry cannot be used:${problems%;}"
+            hint "$repair"
+        fi
+    fi
+fi
+
+# The firmware's entry, for the partition this installation uses.
+if ! command -v efibootmgr >/dev/null || ! listing=$(efibootmgr 2>/dev/null); then
+    skip "The firmware boot entry (efibootmgr could not read the entries)"
+else
+    # install-eac-boot records the partition; for an installation made before it
+    # did, the mounted EFI partition is asked. Without either, the file name decides.
+    partuuid=$(sed -n 's/^ESP_PARTUUID=//p' "$STATE" 2>/dev/null)
+    if [ -z "$partuuid" ] && [ "$(findmnt -no TARGET --target "$ESP" 2>/dev/null)" = "$ESP" ]; then
+        partuuid=$(lsblk -no PARTUUID "$(findmnt -no SOURCE "$ESP")" 2>/dev/null | head -1)
+    fi
+    [[ "$partuuid" =~ ^[0-9A-Fa-f]{8}-([0-9A-Fa-f]{4}-){3}[0-9A-Fa-f]{12}$ ]] || partuuid=""
+    by_file=$(printf '%s\n' "$listing" | grep -i -F "$LOADER")
+    matching=$by_file
+    if [ -n "$partuuid" ]; then
+        matching=$(printf '%s\n' "$by_file" | grep -i -F "$partuuid")
+    fi
+    number=$(printf '%s\n' "$matching" | sed -n 's/^Boot\([0-9A-Fa-f]\{4\}\).*/\1/p' | head -1)
+    if [ -n "$number" ]; then
+        ok "The firmware has a boot entry for the EAC boot manager (Boot$number)"
+    elif [ -n "$by_file" ]; then
+        fail "The firmware's entry for the EAC boot manager is for another partition than this installation's"
+        hint "$repair"
+    else
+        fail "The firmware has no boot entry for the EAC boot manager"
+        hint "A firmware update can remove it. $repair"
+    fi
+fi
+
+
+# ------------------------------------------------------------------- service
+section "Easy Anti-Cheat service"
+if [ -x /usr/local/bin/easyanticheat_eos ]; then
+    ok "Epic's service program is installed"
+else
+    fail "Epic's service program is not installed (/usr/local/bin/easyanticheat_eos)"
+fi
+# Flags 00010000 marks a socket that is listening. A game that is connected shows
+# the same name without it, and other names may merely begin the same way.
+if awk '$NF == "@easyanticheat_eos" && $4 == "00010000" { found = 1 } END { exit !found }' /proc/net/unix 2>/dev/null; then
+    ok "The Easy Anti-Cheat socket @easyanticheat_eos is listening"
+else
+    fail "Nothing is listening on @easyanticheat_eos"
+    hint "As root: /etc/rc.d/rc.eac start"
+fi
+
+echo
+if [ "$fails" -eq 0 ] && [ "$skips" -eq 0 ]; then
+    echo "All checks passed."
+elif [ "$fails" -eq 0 ]; then
+    echo "No failures, but $skips check(s) were skipped. Run it as root for the full report."
+else
+    echo "$fails check(s) failed, $skips skipped."
+fi
+[ "$fails" -eq 0 ]

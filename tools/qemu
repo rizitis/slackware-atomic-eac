@@ -1,0 +1,129 @@
+#!/bin/bash
+#
+# tools/qemu (./atomic test): start an image built by this repository in QEMU, for tests.
+#
+#   tools/qemu IMAGE [uefi|bios] [keep]   (./atomic test asks for these)
+#
+#   IMAGE    _.disk.full (ImmutableSlack)
+#   uefi     with OVMF (default; for an i686 image the default is bios)
+#   bios     with QEMU's own BIOS (SeaBIOS)
+#   keep     a disk image keeps what the VM writes (see below)
+#
+# Settings (environment):
+#   MEM      memory in MB (default: 4096)
+#   PORTS    more host ports to forward to the same port in the VM,
+#            e.g. PORTS="8080 8443". Port 2222 always goes to ssh (22).
+#   OVMF     path of the OVMF firmware (OVMF_CODE / edk2 code file),
+#            if it is not found in the usual places
+#
+# A disk image is opened with -snapshot: what the VM writes (keys,
+# machine-id, settings, an update with atomic-send-update vm) lasts until
+# QEMU exits, also across reboots in the VM, and the file stays as the
+# build made it, ready to write to a disk. With "keep" the writes go into
+# the file. An ISO is opened read-only.
+#
+# An image in an *_i686 output directory (output_i686, output_update_i686)
+# runs in qemu-system-i386 when it is installed, and boots with BIOS.
+
+set -euo pipefail
+
+die() { echo "atomic test: $*" >&2; exit 1; }
+
+[ $# -ge 1 ] && [ $# -le 3 ] || die "usage: $0 IMAGE [uefi|bios] [keep]"
+IMG="$1"
+shift
+FW=""
+KEEP=0
+for a in "$@"; do
+    case "$a" in
+        uefi|bios) [ -z "$FW" ] || die "uefi or bios, only one"; FW=$a ;;
+        keep) KEEP=1 ;;
+        *) die "unknown argument '$a' (uefi, bios or keep)" ;;
+    esac
+done
+[ -f "$IMG" ] || die "no such file: $IMG"
+[ -r "$IMG" ] || die "$IMG is not readable (built as root? sudo chown -R \$USER: on the output directory)"
+
+QEMU=qemu-system-x86_64
+case "$(cd "$(dirname "$IMG")" && pwd)" in
+    *_i686|*_i686/*)
+        [ -n "$FW" ] || FW=bios
+        [ "$FW" = bios ] || die "an i686 image is tested with bios (no 32-bit UEFI firmware here)"
+        if command -v qemu-system-i386 >/dev/null; then
+            QEMU=qemu-system-i386
+        else
+            echo "atomic test: qemu-system-i386 not found, using qemu-system-x86_64 (64-bit CPU)." >&2
+        fi
+        ;;
+esac
+[ -n "$FW" ] || FW=uefi
+case "$IMG" in
+    */*-eac/*) [ "$FW" = uefi ] || die "an EAC image boots only with uefi" ;;
+esac
+command -v "$QEMU" >/dev/null || die "$QEMU is not installed"
+
+case "$IMG" in
+    *) KIND=disk; DEF_MEM=4096 ;;
+esac
+MEM="${MEM:-$DEF_MEM}"
+case "$MEM" in
+    ''|*[!0-9]*) die "MEM must be a number of MB" ;;
+esac
+
+if [ "$KIND" = disk ] && [ "$KEEP" = 1 ] && [ ! -w "$IMG" ]; then
+    die "$IMG is not writable (built as root? sudo chown -R \$USER: on the output directory)"
+fi
+
+FWD="hostfwd=tcp::2222-:22"
+for p in ${PORTS:-}; do
+    case "$p" in
+        ''|*[!0-9]*) die "PORTS: '$p' is not a port number" ;;
+    esac
+    FWD="$FWD,hostfwd=tcp::$p-:$p"
+done
+
+ARGS=(-m "${MEM}M" -smp 2 -vga virtio
+      -netdev "user,id=n1,$FWD" -device virtio-net-pci,netdev=n1)
+
+if [ -w /dev/kvm ]; then
+    ARGS=(-enable-kvm "${ARGS[@]}")
+else
+    echo "atomic test: no access to /dev/kvm, running without KVM (slow)." >&2
+fi
+
+if [ "$FW" = uefi ]; then
+    if [ -z "${OVMF:-}" ]; then
+        for f in /usr/share/qemu/edk2-x86_64-code.fd \
+                 /usr/share/edk2/ovmf/OVMF_CODE.fd \
+                 /usr/share/OVMF/OVMF_CODE.fd \
+                 /usr/share/edk2-ovmf/x64/OVMF_CODE.fd \
+                 /usr/share/ovmf/OVMF.fd; do
+            [ -f "$f" ] && { OVMF="$f"; break; }
+        done
+    fi
+    [ -n "${OVMF:-}" ] && [ -f "$OVMF" ] ||
+        die "no OVMF firmware found for UEFI; set OVMF=/path/to/OVMF_CODE.fd, or use 'bios'"
+    ARGS+=(-drive "if=pflash,format=raw,readonly=on,file=$OVMF")
+fi
+
+if [ "$KIND" = iso ]; then
+    if [ "$FW" = bios ]; then
+        ARGS+=(-cdrom "$IMG" -boot d)
+    else
+        ARGS+=(-drive "file=$IMG,format=raw,if=virtio,readonly=on")
+    fi
+else
+    ARGS+=(-drive "file=$IMG,format=raw,if=virtio")
+    [ "$KEEP" = 1 ] || ARGS+=(-snapshot)
+fi
+
+if [ "$KIND" = disk ]; then
+    if [ "$KEEP" = 1 ]; then
+        echo "keep: what the VM writes goes into $IMG (do not write this file to a disk afterwards)."
+    else
+        echo "-snapshot: $IMG is not changed; the VM's writes are lost when QEMU exits."
+    fi
+fi
+echo "Starting $IMG ($QEMU, $FW, ${MEM} MB). Log in from another terminal with:"
+echo "  ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -p 2222 root@localhost"
+exec "$QEMU" "${ARGS[@]}"

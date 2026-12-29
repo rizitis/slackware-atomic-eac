@@ -1,0 +1,196 @@
+#!/bin/bash
+#
+# tools/send (./atomic send): send an update image (made with ./atomic build, update)
+# to a running ImmutableSlack disk system, over ssh. Only the
+# ranges of the image that hold data are sent (the block map, as for
+# ./atomic publish). There, atomic-update writes them to the slot
+# that is not running, reads them back, checks their sum (sha512; sha256
+# for i686 images) and the filesystem (e2fsck), and only then makes the
+# slot GRUB's default.
+#
+#   ./atomic send [TARGET]   (asks for TARGET if it is not given)
+#
+#   TARGET   ssh destination of the system, e.g. root@192.168.1.20
+#            vm: the VM of ./atomic test (port 2222 on this machine, host key
+#            not checked, because every new image has new keys)
+#
+# Runs as a normal user; it needs ssh to root on the target.
+
+set -euo pipefail
+
+REPO="$(cd "$(dirname "$0")/.." && pwd)"
+# dumpe2fs, for the block map, is often in /sbin
+PATH=$PATH:/sbin:/usr/sbin
+. "$REPO/ImmutableSlack/files/atomic-map.sh"
+
+die() { echo "atomic send: $*" >&2; exit 1; }
+
+[ $# -eq 1 ] || die "usage: $0 TARGET   (e.g. root@192.168.1.20, or vm for the QEMU VM of ./atomic test)"
+TARGET="$1"
+
+if [ "$TARGET" = vm ]; then
+    SSH_DEST=(-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -p 2222 root@localhost)
+    SHOWN="the QEMU VM of ./atomic test (root@localhost, port 2222)"
+else
+    SSH_DEST=("$TARGET")
+    SHOWN="$TARGET"
+fi
+# One ssh connection for the update and the reboot, so the password is
+# asked only once:
+CTL="/tmp/atomic-send-update-$$.ctl"
+SSH=(ssh -o ControlMaster=auto -o "ControlPath=$CTL" -o ControlPersist=60 "${SSH_DEST[@]}")
+trap 'ssh -o "ControlPath=$CTL" -O exit "${SSH_DEST[@]}" >/dev/null 2>&1 || true' EXIT
+
+# The update images atomic build makes (x86_64 and i686), newest first:
+. "$REPO/tools/images.sh"
+mapfile -t IMGS < <(ai_find ImmutableSlack/output_update/_.disk.image ImmutableSlack/output_update_i686/_.disk.image)
+[ ${#IMGS[@]} -gt 0 ] || die "no update image found. Make one first: ./atomic build, then 'update image'"
+IMG=$(ai_pick "update images" "${IMGS[@]}") || die "no answer, nothing done"
+[ -r "$IMG" ] || die "$IMG is not readable (made as root? chown it to your user)"
+for t in dumpe2fs e2fsck; do
+    command -v $t > /dev/null || die "$t not found (e2fsprogs), needed for the block map"
+done
+# i686 images have a .sha256 (sha512 is slow on a 32-bit CPU, and the
+# target reads the written ranges back with it).
+if [ -f "$IMG.sha256" ]; then
+    SUMPROG=sha256sum
+else
+    SUMPROG=sha512sum
+fi
+# The builder's sum of the whole image: what is sent is what was built.
+[ -f "$IMG.${SUMPROG%sum}" ] || die "$IMG.${SUMPROG%sum} not found"
+[ ! "$IMG" -nt "$IMG.${SUMPROG%sum}" ] || die "$IMG.${SUMPROG%sum} is older than the image"
+SUM_SHOWN=${SUMPROG%sum}
+IMG_BYTES=$(stat -c %s "$IMG")
+MAP=$(mktemp /tmp/atomic-send-update-map.XXXXXX)
+trap 'rm -f "$MAP"; ssh -o "ControlPath=$CTL" -O exit "${SSH_DEST[@]}" >/dev/null 2>&1 || true' EXIT
+# Log in first, so the host key and the password are asked now, not after
+# the checks. The connection stays open until the end (the checks take
+# minutes); ServerAliveInterval keeps it alive meanwhile.
+echo "Logging in to $SHOWN..."
+ssh -f -N -o ControlMaster=yes -o "ControlPath=$CTL" -o ControlPersist=yes \
+    -o ServerAliveInterval=30 "${SSH_DEST[@]}" || die "cannot log in to $SHOWN"
+echo "Checking the image against the builder's sum, its filesystem, and its block map..."
+[ "$($SUMPROG < "$IMG" | cut -d ' ' -f 1)" = "$(cut -d ' ' -f 1 "$IMG.${SUMPROG%sum}")" ] ||
+    die "$IMG is not what the builder made (its sum differs from $IMG.${SUMPROG%sum}): build it again"
+am_fsck "$IMG" || die "the filesystem check of $IMG failed"
+am_make "$IMG" > "$MAP" || die "cannot make the block map of $IMG"
+am_check "$MAP" "$IMG_BYTES" || die "the block map of $IMG is not good"
+am_zero_outside "$IMG" "$MAP" || die "$IMG has data outside the block map: the map would leave it out"
+DATA_BYTES=$(am_bytes "$MAP")
+# An EAC image and the others boot in different ways: never one over the other.
+case "$IMG" in
+    */*-eac/_.disk.image) WANT_EAC=yes ;;
+    *) WANT_EAC=no ;;
+esac
+HAS_EAC=$("${SSH[@]}" 'if [ -f /usr/share/slackware-atomic/eac ]; then echo yes; else echo no; fi' < /dev/null) || die "cannot ask $SHOWN what it runs"
+[ "$WANT_EAC" = "$HAS_EAC" ] || die "EAC image: $WANT_EAC, EAC system on $SHOWN: $HAS_EAC. They must be the same (a system changes kind only by a new install)"
+
+echo
+echo "=================================================================="
+echo " Image:  ${IMG#$REPO/}"
+echo " Size:   $((IMG_BYTES / 1024 / 1024)) MB slot, $((DATA_BYTES / 1024 / 1024)) MB with data (sent and written)   Made: $(date -r "$IMG" '+%F %T')"
+echo " Check:  $SUM_SHOWN"
+echo " To:     $SHOWN"
+echo " The running system writes it to its other slot and, if the $SUM_SHOWN"
+echo " sum and the filesystem check pass, boots it next time."
+echo "=================================================================="
+printf "Send it? [yes/no]: "
+read -r ans || ans=no
+[ "$ans" = yes ] || die "nothing done"
+
+echo "Computing the $SUM_SHOWN sum of the data..."
+SUM=$(am_sum "$IMG" "$MAP" $SUMPROG)
+
+# The map goes first, to a file on the target:
+RMAP=$("${SSH[@]}" 'm=$(mktemp /tmp/atomic-update-map.XXXXXX) && cat > "$m" && echo "$m"' < "$MAP") ||
+    die "cannot copy the block map to $SHOWN"
+case "$RMAP" in
+    /tmp/atomic-update-map.*) ;;
+    *) die "cannot copy the block map to $SHOWN" ;;
+esac
+
+# Compress on the way: zstd if both sides have it, else gzip, else none.
+ZIP=none
+for z in zstd gzip; do
+    command -v "$z" >/dev/null || continue
+    if "${SSH[@]}" "command -v $z" </dev/null >/dev/null 2>&1; then
+        ZIP=$z
+        break
+    fi
+done
+if [ "$ZIP" = none ]; then
+    echo "Transfer: not compressed (no zstd or gzip on both sides)"
+else
+    echo "Transfer: compressed with $ZIP"
+fi
+
+set +e
+case "$ZIP" in
+    zstd)
+        am_read "$IMG" "$MAP" | dd bs=4M status=progress | zstd -q -10 -T0 -c | "${SSH[@]}" "zstd -q -dc | atomic-update - $SUM $RMAP $IMG_BYTES"
+        rc=${PIPESTATUS[3]} ;;
+    gzip)
+        am_read "$IMG" "$MAP" | dd bs=4M status=progress | gzip -1 -c | "${SSH[@]}" "gzip -dc | atomic-update - $SUM $RMAP $IMG_BYTES"
+        rc=${PIPESTATUS[3]} ;;
+    *)
+        am_read "$IMG" "$MAP" | dd bs=4M status=progress | "${SSH[@]}" "atomic-update - $SUM $RMAP $IMG_BYTES"
+        rc=${PIPESTATUS[2]} ;;
+esac
+"${SSH[@]}" "rm -f $RMAP" < /dev/null || true
+set -e
+if [ "$rc" -ne 0 ]; then
+    echo
+    die "atomic-update failed (exit $rc): the new slot was NOT activated, the system boots as before"
+fi
+
+echo
+printf "Reboot %s now? [yes/no]: " "$SHOWN"
+read -r ans || ans=no
+if [ "$ans" = yes ]; then
+    # Before the reboot: the running slot and the boot id, to tell the
+    # new boot from the old one afterwards.
+    old_slot=$("${SSH[@]}" '/usr/libexec/slackware-atomic/slot-rollback status 2>/dev/null || slot-rollback status' 2>/dev/null | sed -n 's/^Running slot: //p' || true)
+    old_boot=$("${SSH[@]}" cat /proc/sys/kernel/random/boot_id 2>/dev/null || true)
+    "${SSH[@]}" reboot || true
+    ssh -o "ControlPath=$CTL" -O exit "${SSH_DEST[@]}" >/dev/null 2>&1 || true
+    echo "Reboot sent. Waiting for $SHOWN to come back (up to 10 minutes)..."
+    sleep 20
+    status=""
+    new_boot=""
+    deadline=$((SECONDS + 580))
+    while [ "$SECONDS" -lt "$deadline" ]; do
+        # Without a password prompt first (a key, or the host still down):
+        out=$(ssh -o BatchMode=yes -o ConnectTimeout=5 "${SSH_DEST[@]}" \
+              'cat /proc/sys/kernel/random/boot_id; /usr/libexec/slackware-atomic/slot-rollback status 2>/dev/null || slot-rollback status' 2>&1) && rc=0 || rc=$?
+        if [ "$rc" -ne 0 ] && case "$out" in *"Permission denied"*) true ;; *) false ;; esac; then
+            # The system answers but wants a password (e.g. the VM):
+            out=$(ssh -o ConnectTimeout=5 "${SSH_DEST[@]}" \
+                  'cat /proc/sys/kernel/random/boot_id; /usr/libexec/slackware-atomic/slot-rollback status 2>/dev/null || slot-rollback status' 2>/dev/null) && rc=0 || rc=$?
+        fi
+        if [ "$rc" -eq 0 ]; then
+            new_boot=${out%%$'\n'*}
+            if [ -n "$new_boot" ] && [ "$new_boot" != "$old_boot" ]; then
+                status=${out#*$'\n'}
+                break
+            fi
+        fi
+        sleep 5
+    done
+    if [ -z "$status" ]; then
+        die "$SHOWN did not come back within 10 minutes. Check it on its console: slack-atomic status"
+    fi
+    echo
+    echo "$status"
+    new_slot=$(sed -n 's/^Running slot: //p' <<< "$status")
+    if [ -n "$old_slot" ] && [ "$new_slot" = "$old_slot" ]; then
+        echo
+        echo "WARNING: it still runs slot $new_slot, as before the update."
+        echo "  The new slot did not boot (GRUB menu choice or a failed boot?)."
+        echo "  See README.md: slack-atomic rollback."
+        exit 1
+    fi
+    echo "The new slot is running (was $old_slot)."
+else
+    echo "Not rebooted. The new slot is used at the next reboot."
+fi
