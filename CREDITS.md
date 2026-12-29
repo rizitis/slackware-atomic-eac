@@ -5,7 +5,7 @@
 | Part | Made by | License |
 |---|---|---|
 | `atomic`, `tools/`, `ImmutableSlack/` (the immutable system): [slackware-atomic](https://forge.slackware.nl/rizitis/slackware-atomic) at commit `14dfb78`, with the eac profile added | Ioannis Anagnostakis (r-tz), with Claude (Anthropic) | BSD 2-Clause, `LICENSE` |
-| `eac/` (the anti-cheat service adapter, `eac-check`, the boot part): [Gentoo-EAC-v2-Fortnite](https://github.com/firesand/Gentoo-EAC-v2-Fortnite) | firesand, the original project | MIT, `eac/LICENSE` |
+| `eac/` (the anti-cheat service adapter, `eac-check`, the boot part): [Gentoo-EAC-v2-Fortnite](https://github.com/firesand/Gentoo-EAC-v2-Fortnite) | firesand, the original project, written with the help of Claude (Anthropic), as its README says | MIT, `eac/LICENSE` |
 | `eac/eac-sysvinit/` (the SysVinit adapter), in the same project | [nater1983](https://github.com/nater1983/Gentoo-EAC-v2-Fortnite) | MIT, `eac/LICENSE` |
 | The Slackware port of the boot part, at commit [`44e61da`](https://github.com/rizitis/Gentoo-EAC-v2-Fortnite/commit/44e61daca186e1670a8b15fa3dff5300c9fcb950) of [rizitis/Gentoo-EAC-v2-Fortnite](https://github.com/rizitis/Gentoo-EAC-v2-Fortnite) | Ioannis Anagnostakis (r-tz) | MIT, `eac/LICENSE` |
 | New in `eac/` for the image: `image.sh`, `eac-setup`, `eac-desktop`, `eac-check-image`, `packages`, `get-files`, `nvidia/README.txt`; changed: `eac-sysvinit/rc.eac`, `fortnite.sh`, `.gitignore` | Ioannis Anagnostakis (r-tz), with Claude (Anthropic) | MIT, as the rest of `eac/` |
