@@ -9,6 +9,9 @@
 #               Microsoft's and CachyOS's. Secure Boot itself is then
 #               switched on in the firmware settings, by hand.
 #   3 check     eac-check: what Easy Anti-Cheat wants, and what is missing
+#   4 forget    deletes the private part of the keys made in 2 from this
+#               stick. The PCs keep them in their firmware and the stick
+#               still starts there; 2 makes new keys on the next PC.
 
 set -uo pipefail
 PATH=/usr/sbin:/sbin:/usr/bin:/bin
@@ -105,15 +108,41 @@ keys() {
   fi
 }
 
+forget() {
+  local d found=
+  for d in /var/lib/sbctl/keys/PK /var/lib/sbctl/keys/KEK /var/lib/sbctl/keys/db /root/sbctl-backup; do
+    [ -e "$d" ] && found="$found $d"
+  done
+  if [ -z "$found" ]; then
+    echo "No private Secure Boot keys on this stick. Nothing to do."
+    return
+  fi
+  echo "This deletes the private Secure Boot keys of this stick:"
+  for d in $found; do echo "  $d"; done
+  echo "The PCs where they were enrolled keep them, and the stick still starts"
+  echo "there (it starts with the CachyOS signature). Without them, a change to"
+  echo "the key list of such a PC needs Setup Mode and option 2 again."
+  echo "The CachyOS certificate stays."
+  yes_no "Delete them?" || { echo "Nothing done."; return; }
+  for d in $found; do
+    find "$d" -type f -exec shred -u {} + 2> /dev/null
+    rm -rf "$d" || die "cannot delete $d"
+  done
+  [ -f /var/lib/sbctl/keys/custom/db/cachyos-eac-ca.der ] || echo "WARNING: the CachyOS certificate is missing"
+  echo "Deleted."
+}
+
 echo "What to do?"
 echo "  1) service   install Epic's anti-cheat service (needs the network)"
 echo "  2) keys      Secure Boot keys of this machine"
 echo "  3) check     what Easy Anti-Cheat wants, and what is missing"
-printf "Choice [1-3]: "
+echo "  4) forget    delete the private Secure Boot keys from this stick"
+printf "Choice [1-4]: "
 read -r n || n=
 case "$n" in
   1|service) service ;;
   2|keys) keys ;;
   3|check) exec /usr/sbin/eac-check ;;
+  4|forget) forget ;;
   *) echo "Nothing done." ;;
 esac

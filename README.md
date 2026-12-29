@@ -291,7 +291,12 @@ changed: set Secure Boot back as it was.
 it made on the stick (`/var/lib/sbctl` and `/root/sbctl-backup`). With
 them anyone could sign a boot program that the PCs which keep these keys
 would start. Do not lend the stick to people you do not trust, and
-restore the keys of a PC you will not play on again (section 8).
+restore the keys of a PC you will not play on again (section 8). If you
+do not need them, `eac-setup` option **4** deletes them from the stick:
+the PCs keep them and the stick still starts there, but a change to the
+key list of such a PC then needs Setup Mode and option 2 again. On a USB
+stick a deleted file is not always gone for good, so the advice above
+still holds.
 
 **The Epic service,** once on each stick, with the network on (cable, or
 the network icon top right):
@@ -442,7 +447,7 @@ it was, for its own system.
 
 **Untested yet:** a PC with AMD graphics only, Intel graphics, laptops
 with two graphics cards, restoring factory keys, an update of a stick (only
-of an internal disk), long sessions.
+of an internal disk), long sessions, `eac-setup` option 4 (forget).
 
 
 ## Extra packages
